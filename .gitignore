@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+._*
+.pytest_cache/
+host_config.json
+.local/

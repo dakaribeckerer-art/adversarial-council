@@ -1,0 +1,2389 @@
+#!/usr/bin/env python3
+"""Unit tests for council_runner.py (stdlib unittest, zero network calls)."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import council_runner as cr  # noqa: E402
+
+_MODULE_PATCHES = []
+
+
+def setUpModule() -> None:
+    p1 = mock.patch.object(
+        cr, "HOST_CONFIG_PATH", Path("/nonexistent/adversarial-council-test/host_config.json")
+    )
+    p2 = mock.patch.dict(os.environ, {}, clear=False)
+    p1.start()
+    p2.start()
+    os.environ.pop("ADVERSARIAL_COUNCIL_DISABLE_OPUS", None)
+    os.environ.pop("ADVERSARIAL_COUNCIL_HARNESS_VARS", None)
+    _MODULE_PATCHES.extend([p1, p2])
+
+
+def tearDownModule() -> None:
+    while _MODULE_PATCHES:
+        _MODULE_PATCHES.pop().stop()
+
+
+class TestAntiRecursionAndGuards(unittest.TestCase):
+    def test_child_env_sets_nested_flag_and_appends_fallback_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_dir = Path(td)
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True):
+                with mock.patch.object(cr, "FALLBACK_BIN_DIRS", (fake_dir,)):
+                    env = cr.child_env()
+                    self.assertEqual(env["ADVERSARIAL_COUNCIL_NESTED"], "1")
+                    parts = env["PATH"].split(os.pathsep)
+                    self.assertEqual(parts[0], "/usr/bin")
+                    self.assertEqual(parts[-1], str(fake_dir))
+
+    def test_nested_guard_exits_with_code_2(self) -> None:
+        env = dict(os.environ, ADVERSARIAL_COUNCIL_NESTED="1")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_runner.py"),
+                "plan-check",
+                "--plan-file",
+                "/tmp/does-not-matter.md",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["blocked_reason"], "nested")
+
+    def test_disable_guard_exits_with_code_2(self) -> None:
+        env = dict(os.environ, ADVERSARIAL_COUNCIL_DISABLE="1")
+        env.pop("ADVERSARIAL_COUNCIL_NESTED", None)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_runner.py"),
+                "plan-check",
+                "--plan-file",
+                "/tmp/does-not-matter.md",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["blocked_reason"], "disabled")
+
+    def test_harness_env_guard_blocks_and_override_allows(self) -> None:
+        for var in ("AGENT_HARNESS_RUN_ID", "ORCHESTRATOR_ACTIVE"):
+            env = dict(os.environ)
+            env.pop("ADVERSARIAL_COUNCIL_NESTED", None)
+            env.pop("ADVERSARIAL_COUNCIL_DISABLE", None)
+            env["ADVERSARIAL_COUNCIL_HARNESS_VARS"] = "AGENT_HARNESS_RUN_ID,ORCHESTRATOR_ACTIVE"
+            env[var] = "/tmp/fake-harness"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "council_runner.py"),
+                    "plan-check",
+                    "--plan-file",
+                    "/tmp/does-not-matter.md",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 2)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["blocked_reason"], "harness")
+            self.assertIn(var, payload["harness_vars"])
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "host_config.json"
+            cfg_path.write_text(
+                json.dumps({"harness_env_vars": ["CUSTOM_HARNESS_ID"]}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CUSTOM_HARNESS_ID": "run-1"}, clear=True):
+                self.assertEqual(
+                    cr.get_active_harness_vars(config_path=cfg_path),
+                    ["CUSTOM_HARNESS_ID"],
+                )
+
+        with mock.patch.dict(
+            os.environ,
+            {"ADVERSARIAL_COUNCIL_HARNESS_VARS": "AGENT_HARNESS_RUN_ID", "AGENT_HARNESS_RUN_ID": "1"},
+            clear=True,
+        ):
+            # Must not raise SystemExit when override is enabled.
+            cr.check_guards(allow_nested_harness=True)
+
+    def test_doctor_allowed_even_when_nested_flag_set(self) -> None:
+        with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_NESTED": "1"}):
+            with mock.patch.object(cr, "cmd_doctor", return_value=0) as m_doc:
+                rc = cr.main(["doctor"])
+                self.assertEqual(rc, 0)
+                m_doc.assert_called_once()
+
+
+class TestLocking(unittest.TestCase):
+    def test_lock_contention_exits_with_code_3_and_releases_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "active.lock"
+            fd = cr.acquire_run_lock("test-holder", lock_path=lock_path)
+            try:
+                self.assertTrue(cr.probe_lock_busy(lock_path))
+                holder_raw = lock_path.read_text(encoding="utf-8")
+                holder = json.loads(holder_raw)
+                self.assertEqual(holder["mode"], "test-holder")
+
+                # Contending acquisition must exit 3 (busy), NOT 2.
+                with self.assertRaises(SystemExit) as ctx:
+                    cr.acquire_run_lock("contender", lock_path=lock_path)
+                self.assertEqual(ctx.exception.code, 3)
+            finally:
+                cr.release_run_lock(fd)
+
+            self.assertFalse(cr.probe_lock_busy(lock_path))
+            fd2 = cr.acquire_run_lock("after-release", lock_path=lock_path)
+            cr.release_run_lock(fd2)
+
+    def test_lock_rejects_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "real.txt"
+            target.write_text("original", encoding="utf-8")
+            link = Path(td) / "active.lock"
+            os.symlink(str(target), str(link))
+            with self.assertRaises(SystemExit) as ctx:
+                cr.acquire_run_lock("symlink-test", lock_path=link)
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+
+class TestIsolatedCodexHome(unittest.TestCase):
+    def test_extract_user_codex_provider_strips_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            cfg.write_text(
+                'model = "gpt-6.2-sol"\n'
+                'model_provider = "custom_proxy"\n'
+                'notify = ["evil"]\n\n'
+                "[model_providers.custom_proxy]\n"
+                'name = "CustomProxy"\n'
+                'base_url = "http://127.0.0.1:8080/v1"\n'
+                'wire_api = "responses"\n'
+                'api_key = "sk-should-not-copy"\n',
+                encoding="utf-8",
+            )
+            name, kv = cr.extract_user_codex_provider(cfg)
+            self.assertEqual(name, "custom_proxy")
+            self.assertEqual(kv["base_url"], '"http://127.0.0.1:8080/v1"')
+            self.assertNotIn("api_key", kv)
+
+    def test_prepare_isolated_codex_home_symlinks_auth_and_clears_agents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            user_codex = Path(td) / "user_codex"
+            iso_home = Path(td) / "iso_codex"
+            user_codex.mkdir()
+            (user_codex / "auth.json").write_text('{"token":"dummy"}', encoding="utf-8")
+            (user_codex / "AGENTS.md").write_text("autonomous instructions", encoding="utf-8")
+            (user_codex / "config.toml").write_text(
+                'model_provider = "custom_proxy"\n\n'
+                "[model_providers.custom_proxy]\n"
+                'name = "CustomProxy"\n'
+                'base_url = "http://127.0.0.1:8080/v1"\n'
+                'wire_api = "responses"\n\n'
+                "[mcp_servers.node_repl]\n"
+                'command = "node"\n',
+                encoding="utf-8",
+            )
+            cr.prepare_isolated_codex_home(
+                codex_model="gpt-6.3-astra",
+                home_dir=iso_home,
+                user_codex_dir=user_codex,
+            )
+            cfg_out = (iso_home / "config.toml").read_text(encoding="utf-8")
+            self.assertIn('model = "gpt-6.3-astra"', cfg_out)
+            self.assertIn("[model_providers.custom_proxy]", cfg_out)
+            self.assertIn("hooks = false", cfg_out)
+            self.assertIn("enabled = false", cfg_out)
+            self.assertNotIn("mcp_servers", cfg_out)
+            self.assertEqual((iso_home / "AGENTS.md").read_text(encoding="utf-8"), "")
+            self.assertTrue((iso_home / "auth.json").is_symlink())
+            self.assertEqual(os.readlink(str(iso_home / "auth.json")), str(user_codex / "auth.json"))
+
+
+class TestCommandBuilders(unittest.TestCase):
+    def test_resolve_binary_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "myfakecli"
+            fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            os.chmod(str(fake_bin), 0o755)
+            with mock.patch("shutil.which", return_value=None):
+                with mock.patch.object(cr, "FALLBACK_BIN_DIRS", (Path(td),)):
+                    self.assertEqual(cr.resolve_binary("myfakecli"), str(fake_bin))
+
+    def test_agy_command_omits_disable_slash_by_default_and_places_flags_before_p(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cmd = cr.build_agy_command(
+                model_id="claude-opus-5-5-high",
+                prompt_arg="Review this plan",
+                schema_path=Path("/tmp/schema.json"),
+                timeout=120,
+                agy_bin="/usr/local/bin/agy",
+            )
+        self.assertEqual(cmd[0], "/usr/local/bin/agy")
+        self.assertNotIn("--disable-slash-commands", cmd)
+        self.assertIn("--mode", cmd)
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+        p_idx = cmd.index("-p")
+        self.assertEqual(p_idx, len(cmd) - 2)
+        self.assertEqual(cmd[-1], "Review this plan")
+
+        with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_AGY_DISABLE_SLASH": "1"}, clear=True):
+            cmd_fb = cr.build_agy_command(
+                model_id="claude-opus-5-5-high",
+                prompt_arg="Review",
+                schema_path=None,
+                timeout=60,
+            )
+            self.assertIn("--disable-slash-commands", cmd_fb)
+
+    def test_agy_switches_to_packet_file_when_prompt_exceeds_limit(self) -> None:
+        huge_prompt = "X" * (cr.AGY_INLINE_PROMPT_LIMIT + 100)
+        captured: dict = {}
+
+        def fake_pg(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            envelope = {
+                "conversation_id": "abc-123",
+                "status": "SUCCESS",
+                "structured_output": {
+                    "verdict": "safe_to_ship",
+                    "summary": "ok",
+                    "simplicity_counterfactual": "simple",
+                    "findings": [],
+                    "residual_risks": [],
+                    "checked_scope": [],
+                },
+                "usage": {"total_tokens": 10},
+            }
+            return 0, json.dumps(envelope), "", False
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/local/bin/agy"):
+                with mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_pg):
+                    res = cr.run_agy_backend(
+                        backend_name="opus",
+                        model_id="claude-opus-5-5-high",
+                        prompt=huge_prompt,
+                        repo_dir=run_dir,
+                        schema_path=cr.REVIEW_SCHEMA_PATH,
+                        run_dir=run_dir,
+                        timeout=60,
+                    )
+            self.assertTrue(res["ok"])
+            self.assertEqual(captured["env"].get("ADVERSARIAL_COUNCIL_NESTED"), "1")
+            packet_file = run_dir / "opus_packet.md"
+            self.assertTrue(packet_file.is_file())
+            self.assertIn(str(packet_file), captured["cmd"][-1])
+
+    def test_codex_single_pass_has_model_isolation_and_ephemeral(self) -> None:
+        cmd = cr.build_codex_command(
+            repo_dir=Path("/tmp/repo"),
+            schema_path=Path("/tmp/schema.json"),
+            out_file=Path("/tmp/out.txt"),
+            ephemeral=True,
+            thread_id=None,
+            codex_model="gpt-6.3-astra",
+            codex_bin="/opt/homebrew/bin/codex",
+        )
+        self.assertEqual(cmd[:3], ["/opt/homebrew/bin/codex", "exec", "-s"])
+        self.assertEqual(cmd[3], "read-only")
+        self.assertIn("--ephemeral", cmd)
+        self.assertIn("-m", cmd)
+        self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-6.3-astra")
+        self.assertIn("features.hooks=false", cmd)
+        self.assertIn("features.plugin_hooks=false", cmd)
+        self.assertIn("agents.enabled=false", cmd)
+        self.assertEqual(cmd[-1], "-")
+
+    def test_codex_resume_omits_sandbox_and_cd_flags(self) -> None:
+        cmd = cr.build_codex_command(
+            repo_dir=Path("/tmp/repo"),
+            schema_path=Path("/tmp/schema.json"),
+            out_file=Path("/tmp/out.txt"),
+            ephemeral=False,
+            thread_id="01a26df9-ae87-7c41-a34b-8a2b6825ce8c",
+            codex_model="gpt-6.3-astra",
+        )
+        self.assertEqual(cmd[:3], ["codex", "exec", "resume"])
+        self.assertNotIn("-s", cmd)
+        self.assertNotIn("-C", cmd)
+        self.assertIn("-m", cmd)
+        self.assertIn("01a26df9-ae87-7c41-a34b-8a2b6825ce8c", cmd)
+        self.assertEqual(cmd[-1], "-")
+
+    def test_codex_model_not_found_retries_once_without_model_flag(self) -> None:
+        calls: list = []
+
+        def fake_pg(cmd, **kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return 1, "", "error: model_not_found gpt-6.3-astra", False
+            jsonl = "\n".join(
+                [
+                    json.dumps({"type": "thread.started", "thread_id": "t1"}),
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {
+                                "type": "agent_message",
+                                "text": json.dumps(
+                                    {
+                                        "verdict": "safe_to_ship",
+                                        "summary": "ok",
+                                        "simplicity_counterfactual": "simple",
+                                        "findings": [],
+                                        "residual_risks": [],
+                                        "checked_scope": [],
+                                    }
+                                ),
+                            },
+                        }
+                    ),
+                ]
+            )
+            return 0, jsonl, "", False
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/codex"):
+                with mock.patch.object(cr, "prepare_isolated_codex_home", return_value=run_dir):
+                    with mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_pg):
+                        res = cr.run_codex_backend(
+                            prompt="test",
+                            repo_dir=run_dir,
+                            schema_path=cr.REVIEW_SCHEMA_PATH,
+                            run_dir=run_dir,
+                            timeout=30,
+                            codex_model="gpt-6.3-astra",
+                        )
+            self.assertEqual(len(calls), 2)
+            self.assertIn("-m", calls[0])
+            self.assertNotIn("-m", calls[1])
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["model_fallback"])
+
+
+class TestSubprocessProcessGroup(unittest.TestCase):
+    def test_timeout_kills_process_group(self) -> None:
+        t0 = time.monotonic()
+        rc, _, _, timed_out = cr.run_subprocess_pg(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd="/tmp",
+            env=dict(os.environ),
+            timeout=1,
+        )
+        self.assertTrue(timed_out)
+        self.assertEqual(rc, -1)
+        self.assertLess(time.monotonic() - t0, 6.0)
+
+
+class TestParsing(unittest.TestCase):
+    def test_parse_codex_jsonl_extracts_thread_id_message_and_usage(self) -> None:
+        sample = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "tid-42"}),
+                json.dumps({"type": "turn.started"}),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"id": "item_0", "type": "agent_message", "text": '{"verdict":"safe_to_ship"}'},
+                    }
+                ),
+                json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}}),
+            ]
+        )
+        tid, msg, usage = cr.parse_codex_jsonl(sample)
+        self.assertEqual(tid, "tid-42")
+        self.assertEqual(msg, '{"verdict":"safe_to_ship"}')
+        self.assertEqual(usage["output_tokens"], 20)
+
+    def test_parse_agy_envelope_prefers_structured_output(self) -> None:
+        env = json.dumps(
+            {
+                "conversation_id": "conv-1",
+                "status": "SUCCESS",
+                "structured_output": {"verdict": "do_not_ship", "findings": []},
+                "response": "ignored prose",
+                "usage": {"total_tokens": 50},
+            }
+        )
+        _, parsed, _, usage, cid, status = cr.parse_agy_envelope(env)
+        self.assertEqual(status, "SUCCESS")
+        self.assertEqual(cid, "conv-1")
+        self.assertEqual(parsed, {"verdict": "do_not_ship", "findings": []})
+        self.assertEqual(usage["total_tokens"], 50)
+
+    def test_parse_agy_envelope_falls_back_to_fenced_json(self) -> None:
+        env = json.dumps(
+            {
+                "conversation_id": "conv-2",
+                "status": "SUCCESS",
+                "response": 'Here you go:\n```json\n{"verdict": "ship_after_fixes"}\n```',
+            }
+        )
+        _, parsed, _, _, _, _ = cr.parse_agy_envelope(env)
+        self.assertEqual(parsed, {"verdict": "ship_after_fixes"})
+
+
+class TestAggregationAndDegradation(unittest.TestCase):
+    def test_partial_degradation_and_consensus_detection(self) -> None:
+        codex_res = {
+            "backend": "codex",
+            "backend_key": "codex",
+            "ok": True,
+            "status": "SUCCESS",
+            "parsed": {
+                "verdict": "do_not_ship",
+                "summary": "Missing backup",
+                "simplicity_counterfactual": "Use blue-green",
+                "findings": [
+                    {
+                        "id": "F1",
+                        "severity": "P0",
+                        "category": "operational_risk",
+                        "title": "Database migration drops column without backup",
+                        "location": "migrations/001.sql:12",
+                        "scenario": "Data loss on rollback",
+                        "evidence": "DROP TABLE legacy;",
+                        "suggested_fix": "Take snapshot first",
+                        "confidence": "high",
+                    }
+                ],
+                "residual_risks": ["Downtime window"],
+            },
+        }
+        opus_res = {
+            "backend": "opus",
+            "backend_key": "opus",
+            "ok": True,
+            "status": "SUCCESS",
+            "parsed": {
+                "verdict": "do_not_ship",
+                "summary": "No rollback",
+                "simplicity_counterfactual": "Expand-contract migration",
+                "findings": [
+                    {
+                        "id": "O1",
+                        "severity": "P1",
+                        "category": "operational_risk",
+                        "title": "Drop table without backup or rollback plan",
+                        "location": "migrations/001.sql:10-15",
+                        "scenario": "Irreversible loss",
+                        "evidence": "DROP TABLE legacy;",
+                        "suggested_fix": "Snapshot before drop",
+                        "confidence": "high",
+                    }
+                ],
+                "residual_risks": [],
+            },
+        }
+        gemini_fail = {
+            "backend": "gemini",
+            "backend_key": "gemini",
+            "ok": False,
+            "status": "timeout",
+            "error": "timed out after 240s",
+            "parsed": None,
+        }
+        agg = cr.aggregate_results([codex_res, opus_res, gemini_fail])
+        self.assertTrue(agg["partial"])
+        self.assertEqual(agg["verdict"], "do_not_ship")
+        self.assertEqual(len(agg["failed_backends"]), 1)
+        self.assertEqual(len(agg["groups"]), 1)
+        grp = agg["groups"][0]
+        self.assertTrue(grp["is_consensus"])
+        self.assertEqual(set(grp["supporters"]), {"codex", "opus"})
+        self.assertEqual(grp["severity"], "P0")
+
+    def test_cross_exam_refutation_updates_verdict_to_safe(self) -> None:
+        lone_res = {
+            "backend": "codex",
+            "backend_key": "codex",
+            "ok": True,
+            "status": "SUCCESS",
+            "parsed": {
+                "verdict": "do_not_ship",
+                "summary": "Suspected issue",
+                "simplicity_counterfactual": "ok",
+                "findings": [
+                    {
+                        "id": "F1",
+                        "severity": "P0",
+                        "category": "correctness",
+                        "title": "Imaginary bug",
+                        "location": "app.py:5",
+                        "scenario": "Cannot happen",
+                        "evidence": "guess",
+                        "suggested_fix": "none",
+                        "confidence": "low",
+                    }
+                ],
+                "residual_risks": [],
+            },
+        }
+        gid = cr._group_id_for_refs(["codex:0"])
+        ce_map = {
+            gid: [
+                {"examiner": "opus", "verdict": "refuted", "rationale": "Checked line 5", "evidence": "guarded"},
+                {"examiner": "gemini", "verdict": "refuted", "rationale": "Confirmed guard", "evidence": "guarded"},
+            ]
+        }
+        agg = cr.aggregate_results([lone_res], cross_exam_map=ce_map)
+        self.assertEqual(agg["severity_counts"]["P0"], 1)
+        self.assertEqual(agg["active_severity_counts"]["P0"], 0)
+        self.assertEqual(agg["verdict"], "safe_to_ship")
+        self.assertEqual(agg["groups"][0]["cross_exam"]["status"], "refuted")
+
+
+class TestMechanicalChecksAndTruncation(unittest.TestCase):
+    def test_mechanical_prechecks_detect_conflicts_and_keys(self) -> None:
+        diff = (
+            "+++ b/foo.txt\n"
+            "+<<<<<<< HEAD\n"
+            "+-----BEGIN RSA PRIVATE KEY-----\n"
+        )
+        warnings = cr.run_mechanical_prechecks(diff, ["foo.txt"])
+        self.assertTrue(any("conflict" in w.lower() for w in warnings))
+        self.assertTrue(any("private key" in w.lower() for w in warnings))
+
+    def test_truncate_utf8_respects_max_bytes(self) -> None:
+        text = "A" * (cr.MAX_DIFF_BYTES + 5000)
+        trimmed, truncated = cr.truncate_utf8(text, cr.MAX_DIFF_BYTES)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(trimmed.encode("utf-8")), cr.MAX_DIFF_BYTES)
+
+
+def _mk_res(backend: str, findings: list, ok: bool = True, model: str = "") -> dict:
+    return {
+        "backend": backend,
+        "backend_key": backend,
+        "model": model or cr.BACKEND_MODELS.get(backend, cr.DEFAULT_CODEX_MODEL),
+        "ok": ok,
+        "status": "SUCCESS" if ok else "ERROR",
+        "duration_seconds": 12.5,
+        "parsed": {
+            "verdict": "do_not_ship" if findings else "safe_to_ship",
+            "summary": "s",
+            "simplicity_counterfactual": "c",
+            "findings": findings,
+            "residual_risks": [],
+        } if ok else None,
+        "error": "" if ok else "failed",
+    }
+
+
+def _mk_finding(
+    severity: str,
+    title: str,
+    location: str,
+    category: str = "correctness",
+    scenario: str = "failure scenario",
+) -> dict:
+    return {
+        "id": "F1",
+        "severity": severity,
+        "category": category,
+        "title": title,
+        "location": location,
+        "scenario": scenario,
+        "evidence": "verified evidence",
+        "suggested_fix": "minimal fix",
+        "confidence": "high",
+    }
+
+
+class TestV2Upgrades(unittest.TestCase):
+    def test_default_backends_tiered_to_preserve_opus_quota(self) -> None:
+        parser = cr.build_parser()
+        for cmd in ("plan-check", "code-review"):
+            args = parser.parse_args([cmd])
+            self.assertEqual(cr.parse_backends(args.backends), ["codex", "gemini"])
+        bc_args = parser.parse_args(["blind-council"])
+        self.assertIsNone(bc_args.backends)
+        self.assertEqual(cr.resolve_default_backends("blind-council", bc_args.backends)[0], ["codex", "opus", "gemini"])
+        bc_rc = parser.parse_args(["blind-council", "--recheck"])
+        self.assertEqual(cr.resolve_default_backends("blind-council", bc_rc.backends, recheck=bc_rc.recheck)[0], ["codex", "gemini"])
+        self.assertEqual(cr.DEFAULT_TIMEOUT, 540)
+        self.assertEqual(cr.DEEP_REVIEW_DEFAULT_TIMEOUT, 780)
+        self.assertEqual(cr.MAX_DIFF_BYTES, 150_000)
+        self.assertEqual(cr.AGY_INLINE_PROMPT_LIMIT, 110_000)
+        self.assertEqual(cr.SEMANTIC_MERGE_TIMEOUT, 45)
+
+    def test_code_review_prompt_limits_redundant_file_reads(self) -> None:
+        prompt = cr.build_code_review_prompt(
+            {
+                "target": "uncommitted",
+                "stat": "a.py | 2 +-",
+                "diff": "+x = 1",
+                "truncated": False,
+                "original_diff_bytes": 6,
+                "mechanical_warnings": [],
+            },
+            "",
+            "",
+            Path("/tmp"),
+        )
+        self.assertIn("Do NOT re-read files", prompt)
+        self.assertIn("8-10 read-only tool-call budget", prompt)
+        self.assertIn("Do NOT call memory_* MCP tools", prompt)
+        self.assertIn("NEVER run test suites", prompt)
+        self.assertIn("NEVER drop any real P0/P1", prompt)
+        self.assertIn("belong in P2/P3", prompt)
+
+    def test_extract_locations_preserves_comma_lines_and_strips_suffixes(self) -> None:
+        locs1 = cr.extract_locations("src/kdenlive.py:459,530")
+        self.assertIn("src/kdenlive.py", locs1)
+        self.assertIn("kdenlive.py", locs1)
+        self.assertNotIn("530", locs1)
+
+        locs2 = cr.extract_locations("src/kdenlive.py:~462")
+        self.assertIn("src/kdenlive.py", locs2)
+
+        locs3 = cr.extract_locations("app/main.py#L10-L20; app/util.py:5, app/extra.py:9")
+        self.assertIn("app/main.py", locs3)
+        self.assertIn("app/util.py", locs3)
+        self.assertIn("app/extra.py", locs3)
+
+    def test_deterministic_matcher_merges_duplicates_and_rejects_false_merges(self) -> None:
+        # Positive replay 1: cross-file match via shared identifiers (reframe360 vs kdenlive easing).
+        f_a = _mk_finding(
+            "P1",
+            "Smooth easing is ignored during MLT compilation",
+            "src/reframe360.py:342-371",
+            scenario="ReframeKeyframe easing parameter is dropped by _format_v360_keyframes",
+        )
+        f_b = _mk_finding(
+            "P1",
+            "Keyframe easing dropped when generating MLT XML filters",
+            "src/kdenlive.py:167-172",
+            scenario="_format_v360_keyframes ignores ReframeKeyframe easing field",
+        )
+        self.assertGreater(cr.score_finding_match(f_a, f_b), 0.0)
+
+        # Positive replay 2: same file with :459,530 vs :~462 and shared identifier.
+        f_c = _mk_finding(
+            "P1",
+            "Timebase offset mismatch on stitched clips",
+            "src/kdenlive.py:459,530",
+            scenario="src_offset_sec is not subtracted",
+        )
+        f_d = _mk_finding(
+            "P1",
+            "Stitched source offset missing during render",
+            "src/kdenlive.py:~462",
+            scenario="src_offset_sec stays zero",
+        )
+        self.assertGreater(cr.score_finding_match(f_c, f_d), 0.0)
+
+        # Negative test: unrelated timeout vs parsing bugs in SAME file and SAME category MUST NOT merge!
+        f_timeout = _mk_finding(
+            "P1",
+            "Subprocess lock leaks on timeout expiration",
+            "scripts/runner.py:45",
+            category="correctness",
+            scenario="flock descriptor stays open after killpg",
+        )
+        f_parse = _mk_finding(
+            "P2",
+            "YAML header indentation fails with trailing spaces",
+            "scripts/runner.py:310",
+            category="correctness",
+            scenario="parser raises ValueError on blank tabs",
+        )
+        self.assertEqual(cr.score_finding_match(f_timeout, f_parse), 0.0)
+
+        # IDF test: repo-wide common identifier (>40% of >=6 findings) must not cause false merges.
+        common = _mk_finding("P2", "Missing lock timeout", "a.py:1", scenario="common_helper breaks alpha_metric")
+        other = _mk_finding("P2", "Stale YAML parser cache", "b.py:2", scenario="common_helper breaks beta_metric")
+        filler = [_mk_finding("P2", f"Item {i}", f"f{i}.py:{i}", scenario="common_helper") for i in range(6)]
+        c_ids, c_toks = cr.build_run_idf_exclusions([common, other] + filler)
+        self.assertIn("common_helper", c_ids)
+        self.assertEqual(cr.score_finding_match(common, other, c_ids, c_toks), 0.0)
+
+    def test_semantic_clusterer_invariants_and_fallback(self) -> None:
+        items, ref_map = cr._collect_ref_items([
+            _mk_res("codex", [_mk_finding("P1", "Root bug A", "a.py:1")]),
+            _mk_res("opus", [
+                _mk_finding("P2", "Symptom A1", "a.py:2"),
+                _mk_finding("P1", "Root bug A (primary)", "a.py:3"),
+                _mk_finding("P3", "Omitted minor bug", "z.py:9"),
+            ]),
+        ])
+        raw = [
+            {
+                "canonical_title": "Merged A",
+                # Unknown ref ignored, duplicate opus:1 deduplicated, opus:0 (P2) vs opus:1 (P1) split keeping opus:1
+                "finding_refs": ["codex:0", "opus:0", "opus:1", "opus:1", "bogus:9"],
+            }
+        ]
+        groups = cr.validate_semantic_clusters(raw, ref_map)
+        all_refs = [e["ref"] for g in groups for e in g["entries"]]
+        self.assertEqual(sorted(all_refs), ["codex:0", "opus:0", "opus:1", "opus:2"])
+        merged = [g for g in groups if len(g["entries"]) == 2][0]
+        self.assertEqual(sorted(e["ref"] for e in merged["entries"]), ["codex:0", "opus:1"])
+        self.assertEqual(merged["match_source"], "semantic")
+
+        # Fallback on backend error -> deterministic groups returned cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cr, "run_agy_backend", return_value={"ok": False, "status": "timeout"}):
+                d_groups, sm_status = cr.build_finding_groups(
+                    [_mk_res("codex", [_mk_finding("P1", "A", "a.py:1"), _mk_finding("P2", "B", "b.py:1")]),
+                     _mk_res("opus", [_mk_finding("P1", "C", "c.py:1"), _mk_finding("P2", "D", "d.py:1")])],
+                    run_dir=Path(td),
+                    no_semantic_merge=False,
+                )
+        self.assertTrue(sm_status.startswith("fallback:"))
+        self.assertEqual(len(d_groups), 4)
+
+    def test_severity_honest_consensus_and_verdict_matrix(self) -> None:
+        # P1 (codex) + P3 (opus) -> is_consensus=True, is_consensus_blocking_p1=False
+        # With 3 succeeded families and only 1 lone-P1 equivalent, verdict is ship_after_fixes (NOT do_not_ship).
+        agg = cr.aggregate_results([
+            _mk_res("codex", [_mk_finding("P1", "Missing timeout guard on socket", "net.py:10", scenario="socket_timeout hangs")]),
+            _mk_res("opus", [_mk_finding("P3", "Missing timeout guard on socket", "net.py:10", scenario="socket_timeout hangs")]),
+            _mk_res("gemini", []),
+        ])
+        self.assertTrue(agg["groups"][0]["is_consensus"])
+        self.assertFalse(agg["groups"][0]["is_consensus_blocking_p1"])
+        self.assertEqual(agg["verdict"], "ship_after_fixes")
+
+        # 3 succeeded families: 2 lone P1 -> ship_after_fixes; 3 lone P1 -> do_not_ship
+        agg_2 = cr.aggregate_results([
+            _mk_res("codex", [_mk_finding("P1", "Alpha bug", "a.py:1", scenario="alpha_fn")]),
+            _mk_res("opus", [_mk_finding("P1", "Beta bug", "b.py:2", scenario="beta_fn")]),
+            _mk_res("gemini", []),
+        ])
+        self.assertEqual(agg_2["verdict"], "ship_after_fixes")
+
+        agg_3 = cr.aggregate_results([
+            _mk_res("codex", [_mk_finding("P1", "Alpha bug", "a.py:1", scenario="alpha_fn")]),
+            _mk_res("opus", [_mk_finding("P1", "Beta bug", "b.py:2", scenario="beta_fn")]),
+            _mk_res("gemini", [_mk_finding("P1", "Gamma bug", "c.py:3", scenario="gamma_fn")]),
+        ])
+        self.assertEqual(agg_3["verdict"], "do_not_ship")
+
+        # 2 succeeded families (e.g. degraded 3->2): 2 lone P1 still blocks (preserves v1 strictness)
+        agg_deg = cr.aggregate_results([
+            _mk_res("codex", [_mk_finding("P1", "Alpha bug", "a.py:1", scenario="alpha_fn")]),
+            _mk_res("opus", [_mk_finding("P1", "Beta bug", "b.py:2", scenario="beta_fn")]),
+            _mk_res("gemini", [], ok=False),
+        ])
+        self.assertEqual(agg_deg["verdict"], "do_not_ship")
+
+    def test_blind_council_freezes_groups_and_validates_examiner_ids(self) -> None:
+        r_codex = _mk_res("codex", [_mk_finding("P1", "Socket descriptor leak on retry", "a.py:1", scenario="socket_leak")])
+        r_opus = _mk_res("opus", [_mk_finding("P2", "Missing JWT expiration check", "b.py:1", scenario="jwt_missing")])
+        r_gemini = _mk_res("gemini", [_mk_finding("P2", "SQLite WAL truncation race", "c.py:1", scenario="wal_race")])
+        expected_gid = cr._group_id_for_refs(["codex:0"])
+        other_gid = cr._group_id_for_refs(["opus:0"])
+
+        calls = {"n": 0}
+
+        def fake_sem(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise AssertionError("semantic_merge_findings must run at most once")
+            return None, "applied"
+
+        def fake_agy(**kwargs):
+            return {
+                "backend": kwargs.get("backend_name", "opus_xexam"),
+                "ok": True,
+                "status": "SUCCESS",
+                "duration_seconds": 5.0,
+                "parsed": {
+                    "assessments": [
+                        {"finding_id": expected_gid, "verdict": "refuted", "rationale": "nope", "evidence": "line 1"},
+                        # Injected unexpected finding_id belonging to opus (not assigned to opus!)
+                        {"finding_id": other_gid, "verdict": "refuted", "rationale": "self-refute", "evidence": "bad"},
+                    ]
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            plan_p = Path(td) / "plan.md"
+            plan_p.write_text("# Test Plan\n", encoding="utf-8")
+            with mock.patch.object(cr, "create_run_dir", return_value=Path(td)):
+                with mock.patch.object(cr, "prune_old_runs", return_value={"deleted": 0}):
+                    with mock.patch.object(cr, "run_backends_parallel", return_value=[r_codex, r_opus, r_gemini]):
+                        with mock.patch.object(cr, "semantic_merge_findings", side_effect=fake_sem):
+                            with mock.patch.object(cr, "run_agy_backend", side_effect=fake_agy):
+                                with mock.patch.object(cr, "run_codex_backend", return_value={"ok": False, "status": "ERROR", "duration_seconds": 1.0}):
+                                    rc = cr.cmd_blind_council(
+                                        cr.build_parser().parse_args([
+                                            "blind-council", "--plan-file", str(plan_p), "--repo", td, "--no-prune"
+                                        ])
+                                    )
+            self.assertEqual(rc, 0)
+            summary = json.loads((Path(td) / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(calls["n"], 1)
+            by_id = {g["group_id"]: g for g in summary["groups"]}
+            self.assertEqual(by_id[expected_gid]["cross_exam"]["status"], "refuted")
+            self.assertIsNone(by_id[other_gid]["cross_exam"])
+
+    def test_prune_old_runs_strict_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_ts = time.time() - 10 * 86400
+            # Create 35 old recognized review dirs (>7d old)
+            dirs = []
+            for i in range(35):
+                day = 1 + (i // 24)
+                hr = i % 24
+                d = base / f"adversarial-council-plan-check-202611{day:02d}-{hr:02d}0000-000000{i:02x}"
+                d.mkdir()
+                (d / "summary.json").write_text("{}", encoding="utf-8")
+                os.utime(str(d), (old_ts, old_ts))
+                dirs.append(d)
+
+            active = base / "adversarial-council-plan-check-20261101-000000-ffffffff"
+            active.mkdir()
+            warroom = base / "adversarial-council-warroom-old"
+            warroom.mkdir()
+            plan_md = base / "adversarial-council-plan-keep.md"
+            plan_md.write_text("# keep", encoding="utf-8")
+            sym = base / "adversarial-council-plan-check-20261101-000001-eeeeeeee"
+            os.symlink(str(warroom), str(sym))
+
+            res = cr.prune_old_runs(active_run_dir=active, base_dir=base, max_age_days=7, keep_newest=30)
+            self.assertEqual(res["deleted"], 5)
+            self.assertTrue(active.is_dir())
+            self.assertTrue(warroom.is_dir())
+            self.assertTrue(plan_md.is_file())
+            self.assertTrue(sym.is_symlink())
+            # 30 newest preserved, 5 oldest deleted
+            for d in dirs[:5]:
+                self.assertFalse(d.exists())
+            for d in dirs[5:]:
+                self.assertTrue(d.is_dir())
+
+    def test_stats_subcommand_bypasses_guards_and_handles_v2_v1_and_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_str = cr.dt.datetime.now(cr.dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            d_v2 = base / f"adversarial-council-plan-check-{now_str}-aaaaaaaa"
+            d_v2.mkdir()
+            (d_v2 / "summary.json").write_text(json.dumps({
+                "schema_version": 2,
+                "mode": "plan-check",
+                "verdict": "ship_after_fixes",
+                "partial": False,
+                "consensus_count": 2,
+                "lone_count": 3,
+                "backend_stats": [
+                    {"backend": "codex", "ok": True, "duration_seconds": 50.0, "model_fallback": False},
+                    {"backend": "opus", "ok": True, "duration_seconds": 120.0, "model_fallback": False},
+                ],
+            }), encoding="utf-8")
+
+            d_inc = base / f"adversarial-council-code-review-{now_str}-bbbbbbbb"
+            d_inc.mkdir()  # No summary.json -> skipped_incomplete
+
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_NESTED": "1"}):
+                rc = cr.main(["stats", "--days", "7", "--format", "json", "--base-dir", td])
+            self.assertEqual(rc, 0)
+            out = cr.collect_run_stats(days=7, base_dir=base)
+            self.assertEqual(out["total_runs"], 1)
+            self.assertEqual(out["skipped_incomplete"], 1)
+            self.assertEqual(out["consensus_groups_total"], 2)
+            self.assertEqual(out["per_backend"]["codex"]["median_seconds"], 50.0)
+
+    def test_create_run_dir_sets_0700_and_atomic_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "summary.json"
+            cr._atomic_write_json(p, {"ok": True})
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"ok": True})
+            with mock.patch.object(cr, "Path", wraps=Path) as _:
+                rd = cr.create_run_dir("plan-check")
+                try:
+                    mode = os.stat(str(rd)).st_mode & 0o777
+                    self.assertEqual(mode, 0o700)
+                finally:
+                    rd.rmdir()
+
+    def test_rules_templates_are_manual_only(self) -> None:
+        templates_dir = SCRIPT_DIR.parent / "templates"
+        for fname, expected in (("rules.standard.md", "manual-only"), ("rules.no-opus.md", "manual-only-no-opus")):
+            p = templates_dir / fname
+            self.assertEqual(cr.detect_rules_variant(p), expected)
+            self.assertNotIn("Automatic read-only gates", p.read_text(encoding="utf-8"))
+
+    def test_collect_git_context_excludes_lockfiles_and_uses_u5_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+            (repo / "package-lock.json").write_text('{"lock": 1}\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("a = 1\nb = 99\n", encoding="utf-8")
+            (repo / "package-lock.json").write_text('{"lock": 2}\n', encoding="utf-8")
+
+            ctx = cr.collect_git_context(repo)
+            self.assertIn("app.py", ctx["changed_files"])
+            self.assertIn("package-lock.json", ctx["changed_files"])
+            self.assertIn("b = 99", ctx["diff"])
+            self.assertNotIn('"lock": 2', ctx["diff"])
+
+    def test_stats_aggregates_token_usage_across_v2_legacy_and_hours_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            now_dt = cr.dt.datetime.now(cr.dt.timezone.utc)
+            recent_str = (now_dt - cr.dt.timedelta(hours=1)).strftime("%Y%m%d-%H%M%S")
+            old_str = (now_dt - cr.dt.timedelta(hours=48)).strftime("%Y%m%d-%H%M%S")
+
+            d_recent = base / f"adversarial-council-plan-check-{recent_str}-aaaaaaaa"
+            d_recent.mkdir()
+            (d_recent / "summary.json").write_text(json.dumps({
+                "schema_version": 2,
+                "mode": "plan-check",
+                "verdict": "safe_to_ship",
+                "partial": False,
+                "consensus_count": 1,
+                "lone_count": 0,
+                "backend_stats": [
+                    {
+                        "backend": "codex",
+                        "ok": True,
+                        "duration_seconds": 30.0,
+                        "model_fallback": False,
+                        "usage_tokens": {
+                            "input_tokens": 1000,
+                            "cache_read_tokens": 400,
+                            "output_tokens": 200,
+                            "thinking_tokens": 10,
+                        },
+                    },
+                    {
+                        "backend": "opus",
+                        "ok": True,
+                        "duration_seconds": 50.0,
+                        "model_fallback": False,
+                        "usage_tokens": {
+                            "input_tokens": 2000,
+                            "cache_read_tokens": 5000,
+                            "output_tokens": 500,
+                            "thinking_tokens": 100,
+                        },
+                    },
+                ],
+            }), encoding="utf-8")
+
+            d_old = base / f"adversarial-council-code-review-{old_str}-bbbbbbbb"
+            d_old.mkdir()
+            (d_old / "summary.json").write_text(json.dumps({
+                "mode": "code-review",
+                "verdict": "do_not_ship",
+                "partial": False,
+                "succeeded_backends": ["codex"],
+                "failed_backends": [],
+                "groups": [],
+            }), encoding="utf-8")
+            (d_old / "codex.json").write_text(json.dumps({
+                "ok": True,
+                "duration_seconds": 40.0,
+                "usage": {"input_tokens": 9000, "cached_input_tokens": 3000, "output_tokens": 900},
+            }), encoding="utf-8")
+
+            st_24h = cr.collect_run_stats(hours=24, base_dir=base)
+            self.assertEqual(st_24h["window_label"], "24h")
+            self.assertEqual(st_24h["total_runs"], 1)
+            self.assertEqual(st_24h["token_totals"]["input_tokens"], 3000)
+            self.assertEqual(st_24h["token_totals"]["cache_read_tokens"], 5400)
+            self.assertEqual(st_24h["token_totals"]["output_tokens"], 700)
+
+            st_7d = cr.collect_run_stats(days=7, base_dir=base)
+            self.assertEqual(st_7d["total_runs"], 2)
+            self.assertEqual(st_7d["per_backend"]["codex"]["cache_read_tokens"], 3400)
+            md = cr.render_stats_markdown(st_24h)
+            self.assertIn("Cache Read", md)
+            self.assertIn("5.0k", md)
+
+
+class TestV23PatchesAndFinalReview(unittest.TestCase):
+    def test_recheck_flag_injects_convergence_prompt_and_note(self) -> None:
+        parser = cr.build_parser()
+        for cmd in ("plan-check", "code-review", "blind-council", "final-review"):
+            args_off = parser.parse_args([cmd])
+            args_on = parser.parse_args([cmd, "--recheck"])
+            self.assertFalse(args_off.recheck)
+            self.assertTrue(args_on.recheck)
+
+        p_off = cr.build_plan_check_prompt("Plan body", "", "", Path("/tmp"), recheck=False)
+        p_on = cr.build_plan_check_prompt("Plan body", "", "", Path("/tmp"), recheck=True)
+        self.assertNotIn("Recheck Mode (Pass 2 Convergence)", p_off)
+        self.assertIn("Recheck Mode (Pass 2 Convergence)", p_on)
+
+        git_ctx = {
+            "target": "uncommitted",
+            "stat": "a.py | 1 +",
+            "diff": "+x = 1",
+            "truncated": False,
+            "original_diff_bytes": 6,
+            "mechanical_warnings": [],
+        }
+        c_off = cr.build_code_review_prompt(git_ctx, "", "", Path("/tmp"), recheck=False)
+        c_on = cr.build_code_review_prompt(git_ctx, "", "", Path("/tmp"), recheck=True)
+        self.assertNotIn("Recheck Mode (Pass 2 Convergence)", c_off)
+        self.assertIn("Recheck Mode (Pass 2 Convergence)", c_on)
+
+    def test_render_report_marks_lone_only_do_not_ship_verdict_basis(self) -> None:
+        # 2 unrelated lone P1s across 2 backends -> do_not_ship with 0 P0 and 0 consensus P1.
+        agg_lone = cr.aggregate_results([
+            _mk_res("codex", [_mk_finding("P1", "Socket descriptor leak on retry", "a.py:1", category="operational_risk", scenario="socket_leak")]),
+            _mk_res("gemini", [_mk_finding("P1", "SQLite WAL truncation race", "b.py:2", category="correctness", scenario="wal_race")]),
+        ])
+        self.assertEqual(agg_lone["verdict"], "do_not_ship")
+        self.assertEqual(agg_lone["active_consensus_blocking_p1"], 0)
+        self.assertEqual(agg_lone["active_lone_p1"], 2)
+        with tempfile.TemporaryDirectory() as td:
+            md_lone = cr.render_markdown_report(
+                "plan-check", "plan.md", agg_lone, [], [], Path(td)
+            )
+            self.assertIn("Verdict basis", md_lone)
+            self.assertIn("solely by lone (single-family) P1", md_lone)
+
+            # Consensus P1 -> Verdict basis MUST NOT appear.
+            agg_cons = cr.aggregate_results([
+                _mk_res("codex", [_mk_finding("P1", "Missing timeout guard", "net.py:10", scenario="socket_timeout hangs")]),
+                _mk_res("gemini", [_mk_finding("P1", "Missing timeout guard", "net.py:10", scenario="socket_timeout hangs")]),
+            ])
+            self.assertEqual(agg_cons["active_consensus_blocking_p1"], 1)
+            md_cons = cr.render_markdown_report(
+                "plan-check", "plan.md", agg_cons, [], [], Path(td)
+            )
+            self.assertNotIn("Verdict basis", md_cons)
+
+            # P0 -> Verdict basis MUST NOT appear.
+            agg_p0 = cr.aggregate_results([
+                _mk_res("codex", [_mk_finding("P0", "Data loss", "db.py:5", scenario="drop table")]),
+                _mk_res("gemini", []),
+            ])
+            md_p0 = cr.render_markdown_report(
+                "plan-check", "plan.md", agg_p0, [], [], Path(td)
+            )
+            self.assertNotIn("Verdict basis", md_p0)
+
+    def test_is_quota_error_strict_matching(self) -> None:
+        positives = [
+            "agy (claude-opus-5-5-high): Third-party quota reached. Please switch to Gemini models.",
+            "5-hour third-party usage limit reached",
+            "usage limit reached for model",
+            "quota exceeded for project",
+            "API error: RESOURCE_EXHAUSTED",
+            "HTTP 429 Too Many Requests",
+            "HTTP/1.1 429",
+            "status=429 rate_limit_exceeded",
+            "rate_limit_exceeded",
+            "rate-limit-error",
+            "status_code: 429",
+        ]
+        negatives = [
+            "429",
+            "duration=429s",
+            "error at line 429 in parser.py",
+            "listening on port 4290",
+            "found 429 findings total",
+            "rate_limit = 10",
+            "codex exited 1: syntax error near token",
+        ]
+        for txt in positives:
+            self.assertTrue(cr._is_quota_error(txt), f"expected match for: {txt!r}")
+        for txt in negatives:
+            self.assertFalse(cr._is_quota_error(txt), f"unexpected match for: {txt!r}")
+
+    def test_quota_exhausted_status_report_hint_and_stats_aggregation(self) -> None:
+        # run_agy_backend overrides env_status="ERROR" to QUOTA_EXHAUSTED on quota message.
+        agy_env = json.dumps({
+            "conversation_id": "conv-q",
+            "status": "ERROR",
+            "error": "Third-party quota reached. Please switch to Gemini models.",
+            "response": "",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/agy"):
+                with mock.patch.object(cr, "run_subprocess_pg", return_value=(1, agy_env, "", False)):
+                    res_agy = cr.run_agy_backend(
+                        "opus", "claude-opus-5-5-high", "prompt", run_dir, cr.REVIEW_SCHEMA_PATH, run_dir, 60
+                    )
+            self.assertFalse(res_agy["ok"])
+            self.assertEqual(res_agy["status"], "QUOTA_EXHAUSTED")
+
+            # run_codex_backend detects quota error in structured JSONL error event.
+            codex_out = json.dumps({"type": "error", "message": "HTTP 429 rate limit exceeded"})
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/codex"):
+                with mock.patch.object(cr, "prepare_isolated_codex_home", return_value=run_dir):
+                    with mock.patch.object(cr, "run_subprocess_pg", return_value=(1, codex_out, "", False)):
+                        res_cx = cr.run_codex_backend(
+                            "prompt", run_dir, cr.REVIEW_SCHEMA_PATH, run_dir, 60
+                        )
+            self.assertFalse(res_cx["ok"])
+            self.assertEqual(res_cx["status"], "QUOTA_EXHAUSTED")
+
+            # render_markdown_report includes Quota hint for opus.
+            agg = cr.aggregate_results([res_agy, _mk_res("codex", [])])
+            md_rep = cr.render_markdown_report("blind-council", "plan.md", agg, [res_agy], [], run_dir)
+            self.assertIn("QUOTA_EXHAUSTED", md_rep)
+            self.assertIn("Quota hint", md_rep)
+            self.assertIn("--backends codex,gemini", md_rep)
+
+            # collect_run_stats tracks both v2.3 QUOTA_EXHAUSTED and retroactive ERROR+failed_backends text.
+            now_str = cr.dt.datetime.now(cr.dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            d1 = run_dir / f"adversarial-council-blind-council-{now_str}-11111111"
+            d1.mkdir()
+            (d1 / "summary.json").write_text(json.dumps({
+                "schema_version": 2,
+                "mode": "blind-council",
+                "verdict": "safe_to_ship",
+                "partial": True,
+                "backend_stats": [
+                    {"backend": "codex", "ok": True, "status": "SUCCESS", "duration_seconds": 40.0},
+                    {"backend": "opus", "ok": False, "status": "QUOTA_EXHAUSTED", "duration_seconds": 5.0},
+                ],
+                "failed_backends": [{"backend": "opus", "status": "QUOTA_EXHAUSTED", "error": "quota reached"}],
+            }), encoding="utf-8")
+            d2 = run_dir / f"adversarial-council-blind-council-{now_str}-22222222"
+            d2.mkdir()
+            (d2 / "summary.json").write_text(json.dumps({
+                "schema_version": 2,
+                "mode": "blind-council",
+                "verdict": "safe_to_ship",
+                "partial": True,
+                "backend_stats": [
+                    {"backend": "codex", "ok": True, "status": "SUCCESS", "duration_seconds": 42.0},
+                    {"backend": "opus", "ok": False, "status": "ERROR", "duration_seconds": 6.0},
+                ],
+                "failed_backends": [
+                    {"backend": "opus", "status": "ERROR", "error": "agy (claude-opus-5-5-high): Third-party quota reached."}
+                ],
+            }), encoding="utf-8")
+
+            st = cr.collect_run_stats(days=7, base_dir=run_dir)
+            self.assertEqual(st["per_backend"]["opus"]["quota_errors"], 2)
+            self.assertEqual(st["per_backend"]["codex"]["quota_errors"], 0)
+            st_md = cr.render_stats_markdown(st)
+            self.assertIn("| Quota |", st_md)
+            self.assertIn("| `opus` | 2 | 0 | 2 |", st_md)
+
+    def test_skill_docs_and_manifest_v230_guardrails(self) -> None:
+        plugin_root = SCRIPT_DIR.parent
+        manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "2.3.3")
+        fr_skill = (plugin_root / "skills" / "final-review" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("gemini-4-carbon-high", fr_skill)
+
+        schema = json.loads(cr.FINAL_REVIEW_SCHEMA_PATH.read_text(encoding="utf-8"))
+        self.assertFalse(schema["additionalProperties"])
+        cats = schema["properties"]["findings"]["items"]["properties"]["category"]["enum"]
+        self.assertEqual(
+            cats,
+            ["logic_bug", "inconsistency", "hallucination", "lint_or_typing", "test_or_log_issue", "minor_bug", "security"],
+        )
+
+        for name in ("plan-check", "cross-review", "blind-council", "war-room", "final-review"):
+            txt = (plugin_root / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("When NOT to use", txt, f"{name}/SKILL.md missing When NOT to use")
+        for name in ("plan-check", "cross-review", "final-review"):
+            txt = (plugin_root / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("Max 2 passes", txt.replace("Passes", "passes"), f"{name}/SKILL.md missing 2-pass rule")
+
+        for fname, expected in (("rules.standard.md", "manual-only"), ("rules.no-opus.md", "manual-only-no-opus")):
+            p = plugin_root / "templates" / fname
+            self.assertEqual(cr.detect_rules_variant(p), expected)
+            body = p.read_text(encoding="utf-8")
+            self.assertIn("final-review", body)
+            self.assertNotIn("Automatic read-only gates", body)
+
+    def test_final_review_auto_scope_detects_feature_branch_with_untracked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=str(repo), check=True)
+
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/demo"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "feat commit"], cwd=str(repo), check=True)
+            (repo / "new_helper.py").write_text("def helper(): return 42\n", encoding="utf-8")
+
+            sc = cr.frc.resolve_auto_git_scope(repo, scope="auto")
+            self.assertEqual(sc["mode"], "branch")
+            self.assertEqual(sc["base"], "main")
+            self.assertTrue(sc["include_untracked"])
+            self.assertIn("feat commit", sc["commit_log"])
+
+            ctx = cr.collect_git_context(repo, base=sc["base"], include_untracked=sc["include_untracked"])
+            self.assertIn("app.py", ctx["changed_files"])
+            self.assertIn("new_helper.py", ctx["changed_files"])
+            self.assertIn("Untracked file: new_helper.py", ctx["diff"])
+
+    def test_final_review_static_syntax_and_anti_hallucination_scanner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "broken.py").write_text("def bad(:\n    pass\n", encoding="utf-8")
+            (repo / "ok.json").write_text('{"a": 1}\n', encoding="utf-8")
+            (repo / "test_sample.py").write_text(
+                "def test_empty():\n    pass\n\ndef test_good():\n    assert 1 == 1\n",
+                encoding="utf-8",
+            )
+            diff_text = (
+                "diff --git a/app.py b/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -1,3 +1,6 @@\n"
+                " # TODO: untouched legacy line must NOT trigger\n"
+                "+# TODO: newly added stub\n"
+                "+try:\n"
+                "+    do_work()\n"
+                "+except Exception:\n"
+                "+    pass\n"
+                "+breakpoint()\n"
+                "diff --git a/test_sample.py b/test_sample.py\n"
+                "+++ b/test_sample.py\n"
+                "@@ -1,2 +1,2 @@\n"
+                "+def test_empty():\n"
+                "+    pass\n"
+            )
+            syn, static_rec, hints = cr.frc.run_static_and_hallucination_checks(
+                repo, ["broken.py", "ok.json", "test_sample.py"], diff_text
+            )
+            self.assertEqual(syn["status"], "FAIL")
+            self.assertIn("SyntaxError", syn["details"])
+            self.assertEqual(static_rec["status"], "WARN")
+            joined = "\n".join(hints)
+            self.assertIn("newly added stub", joined)
+            self.assertNotIn("untouched legacy line", joined)
+            self.assertIn("silent_except", joined)
+            self.assertIn("debug_leftover", joined)
+            self.assertIn("test_empty", joined)
+            self.assertNotIn("test_good", joined)
+
+    def test_final_review_test_parser_and_log_slicer_redacts_secrets(self) -> None:
+        pytest_out = (
+            "FAILED tests/test_a.py::test_calc - AssertionError: 1 != 2\n"
+            "=== warnings summary ===\n"
+            "RuntimeWarning: coroutine was never awaited\n"
+            "=== 1 failed, 2 passed, 5 skipped, 1 warning in 0.42s ===\n"
+        )
+        parsed = cr.frc.parse_test_output(pytest_out, "ERROR: trailing stderr", 1)
+        self.assertEqual(parsed["framework"], "pytest")
+        self.assertEqual(parsed["counts"]["passed"], 2)
+        self.assertEqual(parsed["counts"]["failed"], 1)
+        self.assertEqual(parsed["counts"]["skipped"], 5)
+        self.assertEqual(parsed["counts"]["warnings"], 1)
+        self.assertTrue(any("skip ratio" in a for a in parsed["anomalies"]))
+
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "app.log"
+            log_p.write_text(
+                "\n".join([
+                    "INFO startup complete",
+                    "INFO heartbeat ok",
+                    "INFO heartbeat ok",
+                    "INFO heartbeat ok",
+                    "Authorization: Bearer super-secret-jwt-value",
+                    "api_key=sk-1234567890abcdefghijklmnop",
+                    "ERROR failed to connect to upstream HTTP 502",
+                    "INFO shutdown",
+                ]),
+                encoding="utf-8",
+            )
+            sliced = cr.frc.slice_log_evidence([log_p])
+            self.assertEqual(sliced["signal_count"], 1)
+            md = sliced["markdown"]
+            self.assertIn("[repeated 3x]", md)
+            self.assertIn("HTTP 502", md)
+            self.assertNotIn("super-secret-jwt-value", md)
+            self.assertNotIn("sk-1234567890abcdefghijklmnop", md)
+            self.assertIn("[REDACTED]", md)
+
+    def test_final_review_verdict_floor_on_hard_and_soft_check_failures(self) -> None:
+        base_ok = {"verdict": "safe_to_ship"}
+        hard_agg, hard_note = cr.apply_checks_verdict_floor(base_ok, {"hard_failures": ["pytest"], "soft_failures": []})
+        self.assertEqual(hard_agg["verdict"], "do_not_ship")
+        self.assertIsNotNone(hard_note)
+
+        soft_agg, soft_note = cr.apply_checks_verdict_floor(base_ok, {"hard_failures": [], "soft_failures": ["ruff"]})
+        self.assertEqual(soft_agg["verdict"], "ship_after_fixes")
+        self.assertIsNotNone(soft_note)
+
+        err_agg, err_note = cr.apply_checks_verdict_floor({"verdict": "error"}, {"hard_failures": ["pytest"], "soft_failures": []})
+        self.assertEqual(err_agg["verdict"], "error")
+        self.assertIsNone(err_note)
+
+    def test_cmd_final_review_defaults_recheck_stage2_and_stats_recognition(self) -> None:
+        seen_backends: list = []
+
+        def fake_parallel(**kwargs):
+            seen_backends.append(list(kwargs["backends"]))
+            self.assertEqual(kwargs["schema_path"], cr.FINAL_REVIEW_SCHEMA_PATH)
+            return [_mk_res(b, []) for b in kwargs["backends"]]
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            run_base = Path(td) / "runs"
+            run_base.mkdir()
+            now_str = cr.dt.datetime.now(cr.dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            rd1 = run_base / f"adversarial-council-final-review-{now_str}-aaaaaaaa"
+            rd1.mkdir()
+            rd2 = run_base / f"adversarial-council-final-review-{now_str}-bbbbbbbb"
+            rd2.mkdir()
+
+            with mock.patch.object(cr, "run_backends_parallel", side_effect=fake_parallel):
+                with mock.patch.object(cr, "prune_old_runs", return_value={"deleted": 0}):
+                    with mock.patch.object(cr, "create_run_dir", side_effect=[rd1, rd2]):
+                        # Pass 1 defaults to codex,opus,gemini
+                        rc1 = cr.cmd_final_review(
+                            cr.build_parser().parse_args(["final-review", "--repo", str(repo), "--no-checks", "--no-prune"])
+                        )
+                        # Pass 2 --recheck defaults to codex,gemini
+                        rc2 = cr.cmd_final_review(
+                            cr.build_parser().parse_args(["final-review", "--repo", str(repo), "--recheck", "--no-checks", "--no-prune"])
+                        )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_backends[0], ["codex", "opus", "gemini"])
+            self.assertEqual(seen_backends[1], ["codex", "gemini"])
+            self.assertTrue((rd1 / "checks.json").is_file())
+            self.assertTrue((rd1 / "evidence.md").is_file())
+            self.assertTrue((rd1 / "report.md").is_file())
+            self.assertIn("Automated Verification Summary", (rd1 / "report.md").read_text(encoding="utf-8"))
+
+            st = cr.collect_run_stats(days=7, base_dir=run_base)
+            self.assertEqual(st["total_runs"], 2)
+            self.assertEqual(st["runs_by_mode"].get("final-review"), 2)
+
+    def test_v231_zero_opus_stage2_routing_and_p0_corroboration(self) -> None:
+        r_codex = _mk_res("codex", [_mk_finding("P0", "Socket descriptor leak on retry", "net.py:12", category="logic_bug", scenario="socket_leak")])
+        r_opus = _mk_res("opus", [])
+        r_gemini = _mk_res("gemini", [_mk_finding("P1", "Cache key collision bug", "cache.py:50", category="logic_bug", scenario="cache_key_bug")])
+        agg = cr.aggregate_results([r_codex, r_opus, r_gemini])
+        agy_calls: list = []
+        cx_calls: list = []
+
+        def fake_agy(**kwargs):
+            agy_calls.append(kwargs)
+            gid = json.loads(kwargs["prompt"].split("```json\n")[1].split("\n```")[0])[0]["finding_id"] if "```json\n" in kwargs["prompt"] else ""
+            if kwargs["backend_name"] == "gemini_xexam":
+                # Gemini refutes Codex's lone P0 -> must trigger Wave 2 Opus corroboration!
+                p0_gid = [g["group_id"] for g in agg["groups"] if g["severity"] == "P0"][0]
+                return {
+                    "backend": "gemini_xexam",
+                    "ok": True,
+                    "status": "SUCCESS",
+                    "duration_seconds": 5.0,
+                    "parsed": {"assessments": [{"finding_id": p0_gid, "verdict": "refuted", "rationale": "not real", "evidence": "net.py:12"}]},
+                }
+            # Wave 2 Opus confirms P0 -> stays active!
+            p0_gid = [g["group_id"] for g in agg["groups"] if g["severity"] == "P0"][0]
+            return {
+                "backend": kwargs["backend_name"],
+                "ok": True,
+                "status": "SUCCESS",
+                "duration_seconds": 4.0,
+                "parsed": {"assessments": [{"finding_id": p0_gid, "verdict": "confirmed", "rationale": "real leak", "evidence": "net.py:12"}]},
+            }
+
+        def fake_cx(**kwargs):
+            cx_calls.append(kwargs)
+            p1_gid = [g["group_id"] for g in agg["groups"] if g["severity"] == "P1"][0]
+            return {
+                "backend": "codex_xexam",
+                "ok": True,
+                "status": "SUCCESS",
+                "duration_seconds": 3.0,
+                "parsed": {"assessments": [{"finding_id": p1_gid, "verdict": "confirmed", "rationale": "real collision", "evidence": "cache.py:50"}]},
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cr, "run_agy_backend", side_effect=fake_agy):
+                with mock.patch.object(cr, "run_codex_backend", side_effect=fake_cx):
+                    ce_map, ce_res, assigned = cr.run_stage2_cross_exam(
+                        "summary",
+                        agg,
+                        Path(td),
+                        Path(td),
+                        60,
+                        effective_models={"gemini": "gemini-4-neon-xhigh", "opus": "claude-opus-5-5-high"},
+                    )
+        # Wave 1 used STAGE2_GEMINI_MODEL (not xhigh!), Wave 2 used STAGE2_OPUS_MODEL (not high!).
+        self.assertEqual([c["backend_name"] for c in agy_calls], ["gemini_xexam", "opus_xexam_p0"])
+        self.assertEqual(agy_calls[0]["model_id"], cr.STAGE2_GEMINI_MODEL)
+        self.assertEqual(agy_calls[1]["model_id"], cr.STAGE2_OPUS_MODEL)
+        self.assertEqual(len(cx_calls), 1)
+        final = cr.finalize_aggregation(
+            agg["groups"], [r_codex, r_opus, r_gemini],
+            cross_exam_map=ce_map, cross_exam_results=ce_res, valid_examiner_ids=assigned,
+        )
+        p0_grp = [g for g in final["groups"] if g["severity"] == "P0"][0]
+        self.assertEqual(p0_grp["cross_exam"]["status"], "confirmed")
+        self.assertEqual(final["verdict"], "do_not_ship")
+
+    def test_v231_stage2_completeness_and_total_failure_telemetry(self) -> None:
+        r_codex = _mk_res("codex", [_mk_finding("P0", "Critical data loss bug", "db.py:9", scenario="db_loss")])
+        agg = cr.aggregate_results([r_codex, _mk_res("opus", []), _mk_res("gemini", [])])
+        p0_gid = agg["groups"][0]["group_id"]
+        # 2 examiners assigned, only 1 refutes (other timed out) -> must NOT erase P0!
+        ce_map = {p0_gid: [{"examiner": "gemini", "verdict": "refuted", "rationale": "r", "evidence": "e"}]}
+        ce_res = [
+            {"backend": "gemini_xexam", "backend_key": "gemini", "ok": True, "status": "SUCCESS", "duration_seconds": 5.0, "usage": {"input_tokens": 100}},
+            {"backend": "opus_xexam_p0", "backend_key": "opus", "ok": False, "status": "QUOTA_EXHAUSTED", "duration_seconds": 2.0, "error": "quota reached", "usage": {}},
+        ]
+        assigned = {"gemini": {p0_gid}, "opus": {p0_gid}}
+        final = cr.finalize_aggregation(
+            agg["groups"], [r_codex, _mk_res("opus", []), _mk_res("gemini", [])],
+            cross_exam_map=ce_map, cross_exam_results=ce_res, valid_examiner_ids=assigned,
+        )
+        self.assertTrue(final["stage2_partial"])
+        self.assertTrue(final["partial"])
+        self.assertEqual(final["groups"][0]["cross_exam"]["status"], "needs_human")
+        self.assertEqual(final["active_severity_counts"]["P0"], 1)
+        self.assertEqual(final["verdict"], "do_not_ship")
+        with tempfile.TemporaryDirectory() as td:
+            md = cr.render_markdown_report("final-review", "t", final, [], ce_res, Path(td))
+            self.assertIn("[Stage 2]", md)
+            self.assertIn("QUOTA_EXHAUSTED", md)
+
+            # Historical list-based cross_exam.json must be read by collect_run_stats.
+            now_str = cr.dt.datetime.now(cr.dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            d_hist = Path(td) / f"adversarial-council-blind-council-{now_str}-12345678"
+            d_hist.mkdir()
+            (d_hist / "summary.json").write_text(json.dumps({
+                "schema_version": 2, "mode": "blind-council", "verdict": "do_not_ship", "partial": False,
+                "backend_stats": [{"backend": "opus", "ok": True, "status": "SUCCESS", "duration_seconds": 30.0, "usage_tokens": {"input_tokens": 500}}],
+            }), encoding="utf-8")
+            (d_hist / "cross_exam.json").write_text(json.dumps([
+                {"backend": "opus_xexam", "backend_key": "opus", "ok": False, "status": "QUOTA_EXHAUSTED", "error": "quota reached", "usage": {"input_tokens": 250}},
+            ]), encoding="utf-8")
+            st = cr.collect_run_stats(days=7, base_dir=Path(td))
+            self.assertEqual(st["per_backend"]["opus"]["runs"], 1)
+            self.assertEqual(st["per_backend"]["opus"]["stage2_runs"], 1)
+            self.assertEqual(st["per_backend"]["opus"]["stage2_quota_errors"], 1)
+            self.assertEqual(st["per_backend"]["opus"]["quota_errors"], 1)
+            self.assertEqual(st["per_backend"]["opus"]["input_tokens"], 750)
+
+    def test_v231_final_review_skips_opus_on_hard_failures_and_supports_prior_summary(self) -> None:
+        b_auto, note = cr.resolve_default_backends("final-review", None, hard_failures=["pytest"])
+        self.assertEqual(b_auto, ["codex", "gemini"])
+        self.assertIn("Opus 5.5 skipped automatically", note or "")
+        b_forced, note2 = cr.resolve_default_backends("final-review", "codex,opus,gemini", hard_failures=["pytest"])
+        self.assertEqual(b_forced, ["codex", "opus", "gemini"])
+        self.assertIsNone(note2)
+
+        with tempfile.TemporaryDirectory() as td:
+            ps = Path(td) / "summary.json"
+            ps.write_text(json.dumps({
+                "hard_failures": ["unittest"],
+                "groups": [
+                    {"group_id": "G-111111", "severity": "P1", "location": "a.py:10", "title": "Off by one", "entries": [{"finding": {"suggested_fix": "use <="}}]},
+                    {"group_id": "G-222222", "severity": "P1", "location": "b.py:20", "title": "Refuted noise", "cross_exam": {"status": "refuted"}, "entries": [{}]},
+                ],
+            }), encoding="utf-8")
+            blk = cr._load_prior_blockers_block(str(ps))
+            self.assertIn("G-111111", blk)
+            self.assertIn("unittest", blk)
+            self.assertNotIn("G-222222", blk)
+
+    def test_v231_stage2_diff_excerpt_selects_late_hunk(self) -> None:
+        filler = "\n".join(f"+filler_{i} = {i}" for i in range(400))
+        big_diff = (
+            "diff --git a/early.py b/early.py\n"
+            "+++ b/early.py\n"
+            "@@ -1,4 +1,400 @@\n"
+            f"{filler}\n"
+            "diff --git a/late.py b/late.py\n"
+            "+++ b/late.py\n"
+            "@@ -100,4 +100,5 @@\n"
+            " def calc(x):\n"
+            "-    return x - 1\n"
+            "+    return x + 1\n"
+        )
+        ex = cr.build_stage2_diff_excerpt(big_diff, [{"location": "late.py:101"}])
+        self.assertIn("late.py", ex)
+        self.assertIn("return x + 1", ex)
+        self.assertNotIn("filler_10", ex)
+
+    def test_v231_nongit_scope_and_git_scope_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            (d / ".env").write_text("SECRET=abc\n", encoding="utf-8")
+            sc = cr.frc.resolve_auto_git_scope(d)
+            self.assertEqual(sc["mode"], "nongit")
+            self.assertFalse(sc["is_git"])
+            ctx = cr.collect_nongit_context(d)
+            self.assertEqual(ctx["target"], "directory (non-git)")
+            self.assertIn("mod.py", ctx["changed_files"])
+            self.assertNotIn(".env", ctx["changed_files"])
+
+            # Clean --uncommitted stays uncommitted (clean), dirty --scope head flags working_tree_matches_scope=False.
+            repo = d / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+            u_clean = cr.collect_git_context(repo, force_uncommitted=True)
+            self.assertEqual(u_clean["target"], "uncommitted (clean)")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            h_dirty = cr.frc.resolve_auto_git_scope(repo, scope="head")
+            self.assertFalse(h_dirty["working_tree_matches_scope"])
+
+    def test_v231_pytest_signals_cargo_lock_and_test_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            js_repo = Path(td) / "js"
+            (js_repo / "tests").mkdir(parents=True)
+            (js_repo / "tests" / "app.test.js").write_text("test('ok', () => {});\n", encoding="utf-8")
+            self.assertFalse(cr.frc._has_pytest_signals(js_repo))
+
+            rs_repo = Path(td) / "rs"
+            rs_repo.mkdir()
+            (rs_repo / "Cargo.toml").write_text("[package]\nname='x'\nversion='0.1.0'\n", encoding="utf-8")
+            (rs_repo / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+            with mock.patch.object(cr.frc, "_find_tool", return_value="/usr/bin/cargo"):
+                lints = cr.frc.detect_and_run_linters(rs_repo, ["lib.rs"], rs_repo)
+            self.assertEqual(lints[0]["status"], "SKIPPED")
+            self.assertIn("Cargo.lock absent", lints[0]["summary"])
+
+            # pytest -q summary without === borders.
+            q_parsed = cr.frc.parse_test_output("1 failed, 4 passed in 0.21s\n", "", 0)
+            self.assertEqual(q_parsed["framework"], "pytest")
+            self.assertEqual(q_parsed["counts"]["failed"], 1)
+            self.assertEqual(q_parsed["counts"]["passed"], 4)
+
+            # Nested unittest discovery respects __init__.py package chain.
+            py_repo = Path(td) / "py"
+            (py_repo / "tests" / "unit").mkdir(parents=True)
+            (py_repo / "tests" / "unit" / "test_nested.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+            self.assertEqual(cr.frc._find_unittest_dir(py_repo), py_repo / "tests" / "unit")
+            (py_repo / "tests" / "unit" / "__init__.py").write_text("", encoding="utf-8")
+            self.assertEqual(cr.frc._find_unittest_dir(py_repo), py_repo / "tests")
+
+    def test_v231_ast_comment_scanner_has_zero_false_positives_on_self(self) -> None:
+        checks_p = SCRIPT_DIR / "final_review_checks.py"
+        tests_p = SCRIPT_DIR / "test_council_runner.py"
+        fake_diff = (
+            f"# File: final_review_checks.py\n{checks_p.read_text(encoding='utf-8')}\n\n"
+            f"# File: test_council_runner.py\n{tests_p.read_text(encoding='utf-8')}\n"
+        )
+        syn, static_rec, hints = cr.frc.run_static_and_hallucination_checks(
+            SCRIPT_DIR, ["final_review_checks.py", "test_council_runner.py"], fake_diff
+        )
+        self.assertEqual(syn["status"], "PASS")
+        self.assertEqual(static_rec["status"], "PASS", f"unexpected self-scan hints: {hints}")
+
+    def test_v231_hardened_redaction_and_prep_dir_pruning(self) -> None:
+        raw = (
+            '{"password": "my-json-password", "ok": true}\n'
+            "url=https://alice:hunter2@example.com/api\n"
+            "key=AKIAIOSFODNN7EXAMPLE\n"
+            "gkey=AIzaSyDummyGoogleApiKeyValue12345678901\n"
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "MIIEowIBAAKCAQEA\n"
+            "ERROR: trailing diagnostic MUST survive\n"
+        )
+        red = cr.frc.redact_secrets(raw)
+        self.assertNotIn("my-json-password", red)
+        self.assertNotIn("hunter2", red)
+        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", red)
+        self.assertNotIn("AIzaSyDummyGoogleApiKeyValue12345678901", red)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", red)
+        self.assertIn("trailing diagnostic MUST survive", red)
+
+        # Prep dirs are pruned via PREP_DIR_NAME_RE without affecting collect_run_stats.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_ts = time.time() - 10 * 86400
+            for i in range(32):
+                day = 1 + (i // 24)
+                hr = i % 24
+                p = base / f"adversarial-council-final-prep-202611{day:02d}-{hr:02d}0000-000000{i:02x}"
+                p.mkdir()
+                os.utime(str(p), (old_ts, old_ts))
+            pr = cr.prune_old_runs(base_dir=base, max_age_days=7, keep_newest=30)
+            self.assertEqual(pr["deleted"], 2)
+            st = cr.collect_run_stats(days=30, base_dir=base)
+            self.assertEqual(st["skipped_incomplete"], 0)
+
+    def test_v231_agy_preamble_preservation_and_codex_structured_quota(self) -> None:
+        huge = "A" * (cr.AGY_INLINE_PROMPT_LIMIT + 50)
+        captured: dict = {}
+
+        def fake_pg(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return 1, json.dumps({"status": "ERROR", "error": "", "response": "HTTP 429 too many requests"}), "", False
+
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/agy"):
+                with mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_pg):
+                    res = cr.run_agy_backend(
+                        "gemini", cr.BACKEND_MODELS["gemini"], huge, rd, cr.FINAL_REVIEW_SCHEMA_PATH, rd, 60,
+                        preamble=cr.FINAL_REVIEW_PREAMBLE,
+                    )
+        self.assertIn("12-16 total read-only calls", captured["cmd"][-1])
+        self.assertEqual(res["status"], "QUOTA_EXHAUSTED")
+
+        # Codex structured error vs unrelated JSONL content mentioning rate_limit.
+        cx_real = json.dumps({"type": "turn.failed", "error": {"message": "rate_limit_exceeded"}})
+        cx_fp = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "rate_limit = 10"}})
+        self.assertIn("rate_limit_exceeded", cr._extract_codex_error_text(cx_real))
+        self.assertEqual(cr._extract_codex_error_text(cx_fp), "")
+
+    def test_v232_schema_validation_rejects_malformed_without_masking_cli_or_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            # 1. Valid empty {} fails schema validation in Codex when rc==0.
+            def fake_cx_empty(cmd, **kwargs):
+                msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}})
+                return 0, msg, "", False
+
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/codex"), \
+                 mock.patch.object(cr, "prepare_isolated_codex_home", return_value=rd), \
+                 mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_cx_empty):
+                res_cx = cr.run_codex_backend("p", rd, cr.FINAL_REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_cx["ok"])
+            self.assertIsNone(res_cx["parsed"])
+            self.assertIn("schema validation failed", res_cx["error"])
+
+            # 2. Bad verdict enum fails schema validation in agy when rc==0 & SUCCESS.
+            bad_review = {
+                "verdict": "maybe_ship",
+                "summary": "s",
+                "simplicity_counterfactual": "none",
+                "findings": [],
+                "residual_risks": [],
+                "checked_scope": [],
+            }
+
+            def fake_agy_bad(cmd, **kwargs):
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": bad_review, "response": ""}), "", False
+
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/agy"), \
+                 mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_agy_bad):
+                res_agy = cr.run_agy_backend("gemini", cr.BACKEND_MODELS["gemini"], "p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_agy["ok"])
+            self.assertIsNone(res_agy["parsed"])
+            self.assertEqual(res_agy["status"], "ERROR")
+            self.assertIn("schema validation failed", res_agy["error"])
+
+            # 3. Non-zero CLI exit with JSON quota error preserves QUOTA_EXHAUSTED (not masked by schema).
+            def fake_cx_quota(cmd, **kwargs):
+                msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": '{"error":"rate_limit_exceeded"}'}})
+                return 1, msg, "429 rate limit exceeded", False
+
+            with mock.patch.object(cr, "resolve_binary", return_value="/usr/bin/codex"), \
+                 mock.patch.object(cr, "prepare_isolated_codex_home", return_value=rd), \
+                 mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_cx_quota):
+                res_q = cr.run_codex_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_q["ok"])
+            self.assertEqual(res_q["status"], "QUOTA_EXHAUSTED")
+            self.assertNotIn("schema validation failed", res_q["error"])
+
+            # 4. Missing/unreadable schema returns (False, reason) instead of raising.
+            ok_s, err_s = cr.validate_schema_payload({"verdict": "safe_to_ship"}, rd / "missing.schema.json")
+            self.assertFalse(ok_s)
+            self.assertIn("unable to load schema", err_s)
+
+            # 5. Deadline-skipped Codex reports effective skip message.
+            res_dl = cr.run_codex_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 300, deadline=time.monotonic() - 10)
+            self.assertFalse(res_dl["ok"])
+            self.assertIn("deadline exhausted", res_dl["error"])
+
+    def test_v232_stage2_duplicate_examiner_p0_corroboration_and_conflict(self) -> None:
+        p0_group = {
+            "group_id": "G-p0dup1",
+            "severity": "P0",
+            "category": "logic_bug",
+            "title": "Critical crash",
+            "location": "app.py:10",
+            "families": ["openai"],
+            "high_sev_families": ["openai"],
+            "supporters": ["codex"],
+            "is_consensus": False,
+            "is_consensus_blocking_p1": False,
+            "lone_backend": "codex",
+            "lone_family": "openai",
+            "entries": [{"ref": "codex:0", "backend": "codex", "family": "openai", "finding": {"scenario": "boom", "evidence": "app.py:10"}}],
+        }
+        s1_results = [
+            {"backend": "codex", "backend_key": "codex", "ok": True, "status": "SUCCESS", "duration_seconds": 1.0, "parsed": {"summary": "s", "simplicity_counterfactual": "", "residual_risks": []}},
+            {"backend": "opus", "backend_key": "opus", "ok": True, "status": "SUCCESS", "duration_seconds": 1.0, "parsed": {"summary": "s", "simplicity_counterfactual": "", "residual_risks": []}},
+            {"backend": "gemini", "backend_key": "gemini", "ok": True, "status": "SUCCESS", "duration_seconds": 1.0, "parsed": {"summary": "s", "simplicity_counterfactual": "", "residual_risks": []}},
+        ]
+        init_agg = cr.finalize_aggregation([p0_group], s1_results)
+
+        called_peers = []
+
+        def fake_agy(backend_name, model_id, prompt, repo_dir, schema_path, run_dir, timeout, **kwargs):
+            called_peers.append((backend_name, model_id))
+            if backend_name.startswith("gemini"):
+                return {
+                    "backend": backend_name,
+                    "model": model_id,
+                    "ok": True,
+                    "status": "SUCCESS",
+                    "duration_seconds": 0.1,
+                    "parsed": {
+                        "assessments": [
+                            {"finding_id": "G-p0dup1", "verdict": "refuted", "rationale": "dup1", "evidence": "e"},
+                            {"finding_id": "G-p0dup1", "verdict": "refuted", "rationale": "dup2", "evidence": "e"},
+                        ]
+                    },
+                }
+            # Wave 2 Opus corroborates with confirmed.
+            return {
+                "backend": backend_name,
+                "model": model_id,
+                "ok": True,
+                "status": "SUCCESS",
+                "duration_seconds": 0.1,
+                "parsed": {
+                    "assessments": [
+                        {"finding_id": "G-p0dup1", "verdict": "confirmed", "rationale": "real", "evidence": "e"},
+                    ]
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cr, "run_agy_backend", side_effect=fake_agy):
+                ce_map, ce_results, assigned = cr.run_stage2_cross_exam("ctx", init_agg, Path(td), Path(td), 60)
+        self.assertEqual(len(ce_map["G-p0dup1"]), 2)
+        self.assertTrue(any(name.startswith("opus") for name, _ in called_peers))
+        agg = cr.finalize_aggregation([p0_group], s1_results, cross_exam_map=ce_map, cross_exam_results=ce_results, valid_examiner_ids=assigned)
+        self.assertEqual(agg["groups"][0]["cross_exam"]["status"], "confirmed")
+        self.assertEqual(agg["verdict"], "do_not_ship")
+
+        # Conflicting duplicate verdicts from one examiner -> needs_human.
+        conflict_map = {
+            "G-p0dup1": [
+                {"examiner": "gemini", "verdict": "refuted", "rationale": "no", "evidence": "e"},
+                {"examiner": "gemini", "verdict": "confirmed", "rationale": "yes", "evidence": "e"},
+            ]
+        }
+        agg_conf = cr.finalize_aggregation([p0_group], s1_results, cross_exam_map=conflict_map, valid_examiner_ids={"gemini": {"G-p0dup1"}})
+        self.assertEqual(agg_conf["groups"][0]["cross_exam"]["status"], "needs_human")
+        self.assertIn("conflicting duplicate", agg_conf["groups"][0]["cross_exam"]["assessments"][0]["rationale"])
+
+        # Omitted finding_id from ok=True peer marks stage2_partial=True & partial=True.
+        ok_empty_ce = [{"backend": "gemini", "backend_key": "gemini", "ok": True, "status": "SUCCESS", "duration_seconds": 0.1}]
+        agg_inc = cr.finalize_aggregation(
+            [p0_group], s1_results, cross_exam_map={}, cross_exam_results=ok_empty_ce, valid_examiner_ids={"gemini": {"G-p0dup1"}}
+        )
+        self.assertTrue(agg_inc["stage2_partial"])
+        self.assertTrue(agg_inc["partial"])
+        self.assertEqual(agg_inc["stage2_incomplete_ids"], ["G-p0dup1"])
+
+        # Budget-skipped Stage 2 with lone P0 marks stage2_partial=True.
+        agg_skip = cr.finalize_aggregation([p0_group], s1_results, stage2_skipped_reason="insufficient remaining budget")
+        self.assertTrue(agg_skip["stage2_partial"])
+        self.assertTrue(agg_skip["partial"])
+
+    def test_v232_outbound_secret_redaction_stage1_stage2_tracked_and_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+
+            (repo / ".env").write_text("DB_PASSWORD=envSentinelValue123\n", encoding="utf-8")
+            (repo / "app.py").write_text(
+                "DB_PASSWORD='oldDbPassword999'\n"
+                "-----BEGIN RSA PRIVATE KEY-----\n"
+                "MIIEowIBAAKCAQEASENTINELKEYBODY\n",
+                encoding="utf-8",
+            )
+            (repo / "AGENTS.md").write_text("GITHUB_TOKEN=agentsTokenSentinel99\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init with ghp_1234567890abcdefghijklmno"], cwd=str(repo), check=True)
+
+            # Mutate tracked .env and app.py (removing truncated PEM line) + untracked secret file.
+            (repo / ".env").write_text("DB_PASSWORD=envSentinelValue456\n", encoding="utf-8")
+            (repo / "app.py").write_text("DB_PASSWORD='newDbPassword777'\n", encoding="utf-8")
+            (repo / "new_untracked.py").write_text("API_KEY='untrackedSentinel888'\n", encoding="utf-8")
+
+            ctx = cr.collect_git_context(repo, force_uncommitted=True)
+            for outbound in (ctx["diff"], ctx["redacted_full_diff"], ctx["stat"]):
+                self.assertNotIn("envSentinelValue456", outbound)
+                self.assertNotIn("oldDbPassword999", outbound)
+                self.assertNotIn("newDbPassword777", outbound)
+                self.assertNotIn("MIIEowIBAAKCAQEASENTINELKEYBODY", outbound)
+                self.assertNotIn("untrackedSentinel888", outbound)
+            self.assertIn("Sensitive file diff omitted: .env", ctx["diff"])
+            self.assertIn("[REDACTED_PRIVATE_KEY]", ctx["diff"])
+            # Raw untracked_diff stays local for mechanical prechecks.
+            self.assertIn("untrackedSentinel888", ctx["untruncated_diff"])
+
+            # Commit stat suppresses commit message body.
+            h_ctx = cr.collect_git_context(repo, commit="HEAD")
+            self.assertNotIn("ghp_1234567890abcdefghijklmno", h_ctx["stat"])
+
+            # Repository guidelines are redacted centrally.
+            gl = cr.load_repo_guidelines(repo)
+            self.assertNotIn("agentsTokenSentinel99", gl)
+            self.assertIn("[REDACTED]", gl)
+
+    def test_v232_prior_blockers_compact_packing_and_truncation_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            groups = []
+            for i in range(12):
+                groups.append({
+                    "group_id": f"G-{i:06d}",
+                    "severity": "P1",
+                    "location": f"mod_{i}.py:{i + 1}",
+                    "title": f"Blocker title number {i}",
+                    "entries": [{"finding": {"suggested_fix": "F" * 180}}],
+                    "cross_exam": None,
+                })
+            sp = Path(td) / "summary.json"
+            sp.write_text(json.dumps({"groups": groups, "hard_failures": [], "soft_failures": []}), encoding="utf-8")
+            block = cr._load_prior_blockers_block(str(sp), max_bytes=900)
+            for i in range(12):
+                self.assertIn(f"G-{i:06d}", block)
+            # Tight budget forces explicit truncation marker.
+            tight = cr._load_prior_blockers_block(str(sp), max_bytes=260)
+            self.assertIn("[PRIOR BLOCKERS TRUNCATED:", tight)
+
+    def test_v232_git_scope_lockfile_mixed_files_quoted_paths_and_scanner_alignment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True)
+
+            (repo / "package-lock.json").write_text('{"v": 1}\n', encoding="utf-8")
+            (repo / "sub").mkdir()
+            (repo / "sub" / "tracked.py").write_text("a = 1\n", encoding="utf-8")
+            spaced = repo / 'dir with spaces'
+            spaced.mkdir()
+            quoted_name = 'привет "x".py'
+            (spaced / quoted_name).write_text("v = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+            # 1. Lockfile-only uncommitted edit stays uncommitted (never HEAD / clean).
+            (repo / "package-lock.json").write_text('{"v": 2}\n', encoding="utf-8")
+            lf_ctx = cr.collect_git_context(repo)
+            self.assertEqual(lf_ctx["target"], "uncommitted")
+            self.assertIn("package-lock.json", lf_ctx["changed_files"])
+            self.assertIn("noisy-diff exclusions", lf_ctx["stat"])
+            subprocess.run(["git", "checkout", "--", "package-lock.json"], cwd=str(repo), check=True)
+
+            # 2. Mixed --files from subdirectory includes tracked diff AND untracked snapshot without duplicate.
+            (repo / "sub" / "tracked.py").write_text("a = 2\n", encoding="utf-8")
+            (repo / "sub" / "new_file.py").write_text("b = 3\n", encoding="utf-8")
+            sub_ctx = cr.collect_git_context(repo / "sub", files=["tracked.py", "new_file.py"])
+            self.assertIn("# Unstaged diff", sub_ctx["diff"])
+            self.assertIn("# File: new_file.py", sub_ctx["diff"])
+            self.assertNotIn("# File: tracked.py", sub_ctx["diff"])
+            subprocess.run(["git", "checkout", "--", "sub/tracked.py"], cwd=str(repo), check=True)
+            (repo / "sub" / "new_file.py").unlink()
+
+            # 3. Mixed UTF-8 + quote C-quoted path decoding (no latin1 crash!) and header-state isolation.
+            dec = cr.frc.unquote_git_path(r'"b/привет \"x\".py"')
+            self.assertEqual(dec, 'b/привет "x".py')
+            synth_diff = (
+                'diff --git "a/dir with spaces/привет \\"x\\".py" "b/dir with spaces/привет \\"x\\".py"\n'
+                '--- "a/dir with spaces/привет \\"x\\".py"\n'
+                '+++ "b/dir with spaces/привет \\"x\\".py"\n'
+                "@@ -1 +1,2 @@\n"
+                " v = 1\n"
+                "+++ not a header\n"
+                "diff --git a/deleted.py b/deleted.py\n"
+                "--- a/deleted.py\n"
+                "+++ /dev/null\n"
+                "@@ -1 +0,0 @@\n"
+                "-bye\n"
+            )
+            added, _, _ = cr.frc._parse_diff_added_lines(synth_diff)
+            target_key = 'dir with spaces/привет "x".py'
+            self.assertIn(target_key, added)
+            secs = cr._split_diff_sections(synth_diff)
+            sec_paths = [p for p, _ in secs]
+            self.assertIn(target_key, sec_paths)
+            self.assertIn("deleted.py", sec_paths)
+
+            # 4. Staged edit + full revert produces scanner_diff == "" (not None).
+            (repo / "sub" / "tracked.py").write_text("a = 99\n", encoding="utf-8")
+            subprocess.run(["git", "add", "sub/tracked.py"], cwd=str(repo), check=True)
+            (repo / "sub" / "tracked.py").write_text("a = 1\n", encoding="utf-8")
+            rev_ctx = cr.collect_git_context(repo)
+            self.assertIsNotNone(rev_ctx["scanner_diff"])
+            self.assertEqual(rev_ctx["scanner_diff"], "")
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", "sub/tracked.py"], cwd=str(repo), check=True)
+
+            # 5. Non-git >40 files sets truncated=True without byte-cap wording.
+            ng = Path(td) / "ng"
+            ng.mkdir()
+            for i in range(42):
+                (ng / f"f{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+            ng_ctx = cr.collect_nongit_context(ng, max_files=40)
+            self.assertTrue(ng_ctx["truncated"])
+            self.assertFalse(ng_ctx["diff_bytes_truncated"])
+            note = cr._format_truncation_note(ng_ctx)
+            self.assertIn("more than 40 files", note)
+            self.assertNotIn("bytes to", note)
+
+    def test_v232_checks_unittest_multisuite_deadlines_and_go_vendor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # 1. Real unittest.TestCase inside nested non-package subdir runs and passes when pytest is absent.
+            ut_repo = d / "ut_repo"
+            (ut_repo / "tests" / "unit").mkdir(parents=True)
+            (ut_repo / "tests" / "unit" / "test_real.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(cr.frc, "_find_tool", return_value=None):
+                t_rec = cr.frc.detect_and_run_tests(ut_repo, d)
+            self.assertEqual(t_rec["status"], "PASS")
+            self.assertEqual(t_rec["parsed"]["counts"]["passed"], 1)
+
+            # *_test.py-only directory does NOT trigger 0-test unittest discover.
+            ut_only = d / "ut_only"
+            ut_only.mkdir()
+            (ut_only / "foo_test.py").write_text("def test_x(): assert True\n", encoding="utf-8")
+            self.assertEqual(cr.frc._find_unittest_candidates(ut_only), [])
+
+            # 2. Multi-suite mixed pytest + unittest aggregates counts & ignores fake log text.
+            mixed_out = (
+                "1 failed, 2 passed in 0.10s\n"
+                "=== 3 passed in 0.05s ===\n"
+                "Ran 4 tests in 0.02s\n"
+                "suite2 log says failures=99 errors=50\n"
+                "OK\n"
+            )
+            mp = cr.frc.parse_test_output(mixed_out, "", 0)
+            self.assertEqual(mp["framework"], "mixed")
+            self.assertEqual(mp["counts"]["failed"], 1)
+            self.assertEqual(mp["counts"]["passed"], 9)
+
+            green_two_ut = (
+                "Ran 2 tests in 0.01s\n"
+                "OK\n"
+                "noise mentioning failures=7\n"
+                "Ran 3 tests in 0.01s\n"
+                "OK\n"
+            )
+            gp = cr.frc.parse_test_output(green_two_ut, "", 0)
+            self.assertEqual(gp["framework"], "unittest")
+            self.assertEqual(gp["counts"]["failed"], 0)
+            self.assertEqual(gp["counts"]["passed"], 5)
+
+            # 3. Syntax deadline hit returns TIMEOUT even when checked_count == 0.
+            syn_to, _, _ = cr.frc.run_static_and_hallucination_checks(
+                d, ["missing.py"], "", deadline=time.monotonic() - 1
+            )
+            self.assertEqual(syn_to["status"], "TIMEOUT")
+
+            # 4. Large >2 MB file skip reported cleanly.
+            big_p = d / "huge.json"
+            big_p.write_bytes(b" " * (cr.frc.MAX_STATIC_FILE_BYTES + 16))
+            syn_big, _, _ = cr.frc.run_static_and_hallucination_checks(d, ["huge.json"], "")
+            self.assertEqual(syn_big["status"], "SKIPPED")
+            self.assertIn("large file", syn_big["summary"])
+
+            # 5. vendor/*_test.go is skipped by _has_file_with_suffix.
+            go_repo = d / "go_repo"
+            (go_repo / "vendor" / "pkg").mkdir(parents=True)
+            (go_repo / "vendor" / "pkg" / "v_test.go").write_text("package pkg\n", encoding="utf-8")
+            self.assertFalse(cr.frc._has_file_with_suffix(go_repo, "_test.go"))
+
+            # 6. collect_final_review_evidence still slices explicit log file even after tiny checks_timeout.
+            lf = d / "app.log"
+            lf.write_text("ERROR: boom sentinel log line\n", encoding="utf-8")
+            ev = cr.frc.collect_final_review_evidence(
+                d, [], "", d, log_files=[lf], no_checks=True, checks_timeout=1
+            )
+            self.assertIn("boom sentinel log line", ev["evidence_markdown"])
+
+    def test_v233_variant_a_gemini_model_routing_and_env_overrides(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ADVERSARIAL_COUNCIL_GEMINI_MODEL", None)
+            os.environ.pop("ADVERSARIAL_COUNCIL_FINAL_REVIEW_GEMINI_MODEL", None)
+            self.assertEqual(cr.resolve_gemini_model("final-review", None), "gemini-4-carbon-high")
+            self.assertEqual(cr.resolve_gemini_model("plan-check", None), "gemini-4-neon-xhigh")
+            self.assertEqual(cr.resolve_gemini_model("code-review", None), "gemini-4-neon-xhigh")
+            self.assertEqual(cr.resolve_gemini_model("blind-council", None), "gemini-4-neon-xhigh")
+            # Generic env override applies to all modes unless mode-specific env or CLI is set.
+            os.environ["ADVERSARIAL_COUNCIL_GEMINI_MODEL"] = "gemini-4-neon-high"
+            self.assertEqual(cr.resolve_gemini_model("final-review", None), "gemini-4-neon-high")
+            self.assertEqual(cr.resolve_gemini_model("plan-check", None), "gemini-4-neon-high")
+            # Mode-specific env beats generic env on final-review.
+            os.environ["ADVERSARIAL_COUNCIL_FINAL_REVIEW_GEMINI_MODEL"] = "gemini-4-carbon-medium"
+            self.assertEqual(cr.resolve_gemini_model("final-review", None), "gemini-4-carbon-medium")
+            self.assertEqual(cr.resolve_gemini_model("plan-check", None), "gemini-4-neon-high")
+            # Explicit CLI flag wins over both env vars.
+            self.assertEqual(cr.resolve_gemini_model("final-review", "gemini-4-neon-xhigh"), "gemini-4-neon-xhigh")
+
+        # Verify cmd_plan_check vs cmd_final_review forward Variant A models to run_backends_parallel.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            plan_p = d / "plan.md"
+            plan_p.write_text("# Test plan\n", encoding="utf-8")
+            (d / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            captured = {}
+
+            def fake_run(backends, **kwargs):
+                captured["gemini_model"] = kwargs.get("gemini_model")
+                captured["codex_reasoning"] = kwargs.get("codex_reasoning")
+                return [
+                    {
+                        "backend": b,
+                        "backend_key": b,
+                        "model": kwargs.get("gemini_model") if b == "gemini" else "gpt-6.3-astra",
+                        "ok": True,
+                        "status": "SUCCESS",
+                        "duration_seconds": 0.1,
+                        "parsed": {
+                            "verdict": "safe_to_ship",
+                            "summary": "ok",
+                            "simplicity_counterfactual": "",
+                            "findings": [],
+                            "residual_risks": [],
+                            "checked_scope": [],
+                        },
+                    }
+                    for b in backends
+                ]
+
+            parser = cr.build_parser()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADVERSARIAL_COUNCIL_GEMINI_MODEL", None)
+                os.environ.pop("ADVERSARIAL_COUNCIL_FINAL_REVIEW_GEMINI_MODEL", None)
+                os.environ.pop("ADVERSARIAL_COUNCIL_CODEX_REASONING", None)
+                with mock.patch.object(cr, "create_run_dir", return_value=d / "r1"), \
+                     mock.patch.object(cr, "run_backends_parallel", side_effect=fake_run):
+                    (d / "r1").mkdir()
+                    p_args = parser.parse_args(["plan-check", "--plan-file", str(plan_p), "--repo", str(d), "--no-prune", "--no-semantic-merge"])
+                    cr.cmd_plan_check(p_args)
+                self.assertEqual(captured["gemini_model"], "gemini-4-neon-xhigh")
+                self.assertEqual(captured["codex_reasoning"], "high")
+
+                with mock.patch.object(cr, "create_run_dir", return_value=d / "r2"), \
+                     mock.patch.object(cr, "run_backends_parallel", side_effect=fake_run):
+                    (d / "r2").mkdir()
+                    fr_args = parser.parse_args(["final-review", "--repo", str(d), "--no-checks", "--no-cross-exam", "--no-prune", "--no-semantic-merge"])
+                    cr.cmd_final_review(fr_args)
+                self.assertEqual(captured["gemini_model"], "gemini-4-carbon-high")
+                self.assertEqual(captured["codex_reasoning"], "xhigh")
+
+    def test_v233_codex_effort_routing_cli_flag_validation_and_report_visibility(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ADVERSARIAL_COUNCIL_CODEX_REASONING", None)
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None), "xhigh")
+            self.assertEqual(cr.resolve_codex_reasoning("blind-council", None), "xhigh")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, recheck=True), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("blind-council", None, recheck=True), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["pytest"]), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("plan-check", None), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("code-review", None), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("codex-turn", None), "high")
+            # Explicit empty string defers to Codex default.
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", ""), "")
+            # Env override wins over mode defaults, CLI wins over env.
+            os.environ["ADVERSARIAL_COUNCIL_CODEX_REASONING"] = "medium"
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None), "medium")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", "max"), "max")
+        # Invalid TOML-breaking characters rejected.
+        with self.assertRaises(ValueError):
+            cr._validate_codex_reasoning('xhigh"\nmodel="evil')
+
+        # build_codex_command emits explicit -c model_reasoning_effort for both exec & resume.
+        exec_cmd = cr.build_codex_command(Path("/tmp"), None, Path("/tmp/o.txt"), codex_reasoning="xhigh")
+        self.assertIn('model_reasoning_effort="xhigh"', exec_cmd)
+        res_cmd = cr.build_codex_command(Path("/tmp"), None, Path("/tmp/o.txt"), thread_id="t-1", codex_reasoning="high")
+        self.assertIn('model_reasoning_effort="high"', res_cmd)
+
+        # Verify all remaining command handlers (code-review, blind-council, codex-turn) forward resolved effort.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "a.py").write_text("x = 1\n", encoding="utf-8")
+            seen = {}
+
+            def fake_run(backends, **kwargs):
+                seen["s1_effort"] = kwargs.get("codex_reasoning")
+                return [
+                    {
+                        "backend": b,
+                        "backend_key": b,
+                        "model": "gpt-6.3-astra" if b == "codex" else "gemini-4-neon-xhigh",
+                        "reasoning_effort": kwargs.get("codex_reasoning") if b == "codex" else "",
+                        "ok": True,
+                        "status": "SUCCESS",
+                        "duration_seconds": 0.1,
+                        "parsed": {"verdict": "safe_to_ship", "summary": "s", "simplicity_counterfactual": "", "findings": [], "residual_risks": [], "checked_scope": []},
+                    }
+                    for b in backends
+                ]
+
+            def fake_s2(**kwargs):
+                seen["s2_effort"] = kwargs.get("codex_reasoning")
+                return {}, [], {}
+
+            parser = cr.build_parser()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADVERSARIAL_COUNCIL_CODEX_REASONING", None)
+                with mock.patch.object(cr, "create_run_dir", return_value=d / "cr1"), \
+                     mock.patch.object(cr, "run_backends_parallel", side_effect=fake_run):
+                    (d / "cr1").mkdir()
+                    cr_args = parser.parse_args(["code-review", "--repo", str(d), "--files", "a.py", "--no-prune", "--no-semantic-merge"])
+                    cr.cmd_code_review(cr_args)
+                self.assertEqual(seen["s1_effort"], "high")
+
+                plan_p = d / "p.md"
+                plan_p.write_text("# Plan\n", encoding="utf-8")
+                with mock.patch.object(cr, "create_run_dir", return_value=d / "bc1"), \
+                     mock.patch.object(cr, "run_backends_parallel", side_effect=fake_run), \
+                     mock.patch.object(cr, "run_stage2_cross_exam", side_effect=fake_s2):
+                    (d / "bc1").mkdir()
+                    bc_args = parser.parse_args(["blind-council", "--plan-file", str(plan_p), "--repo", str(d), "--no-prune", "--no-semantic-merge"])
+                    cr.cmd_blind_council(bc_args)
+                self.assertEqual(seen["s1_effort"], "xhigh")
+                self.assertEqual(seen["s2_effort"], "high")
+
+                with mock.patch.object(cr, "create_run_dir", return_value=d / "ct1"), \
+                     mock.patch.object(cr, "run_codex_backend", return_value={"backend": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high", "ok": True, "status": "SUCCESS", "duration_seconds": 0.1}) as m_ct:
+                    (d / "ct1").mkdir()
+                    ct_args = parser.parse_args(["codex-turn", "--prompt-file", str(plan_p), "--repo", str(d), "--no-schema"])
+                    cr.cmd_codex_turn(ct_args)
+                self.assertEqual(m_ct.call_args.kwargs["codex_reasoning"], "high")
+
+            # Telemetry: reasoning_effort appears in backend_stats, report.md, and Stage 2 skip dict.
+            cx_res = {"backend": "codex", "backend_key": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "xhigh", "ok": True, "status": "SUCCESS", "duration_seconds": 1.2, "usage": {}}
+            s2_res = {"backend": "codex_xexam", "backend_key": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "high", "ok": False, "status": "timeout", "duration_seconds": 0.0, "error": "budget"}
+            stats = cr._collect_backend_stats([cx_res])
+            self.assertEqual(stats[0]["reasoning_effort"], "xhigh")
+            agg = cr.finalize_aggregation([], [cx_res])
+            md = cr.render_markdown_report("final-review", "HEAD", agg, [cx_res], [s2_res], d)
+            self.assertIn("effort=`xhigh`", md)
+            self.assertIn("effort=`high`", md)
+
+            # Synthetic Stage 2 budget-skip dict carries reasoning_effort for codex.
+            p0_grp = {
+                "group_id": "G-000001", "severity": "P0", "category": "logic_bug", "title": "t", "location": "a.py:1",
+                "families": ["google"], "high_sev_families": ["google"], "supporters": ["gemini"],
+                "is_consensus": False, "is_consensus_blocking_p1": False, "lone_backend": "gemini", "lone_family": "google",
+                "entries": [{"ref": "gemini:0", "backend": "gemini", "family": "google", "finding": {"scenario": "s", "evidence": "e"}}],
+            }
+            init_agg = cr.finalize_aggregation([p0_grp], [
+                {"backend": "codex", "backend_key": "codex", "ok": True, "status": "SUCCESS", "duration_seconds": 1.0, "parsed": {"summary": "", "simplicity_counterfactual": "", "residual_risks": []}},
+                {"backend": "gemini", "backend_key": "gemini", "ok": True, "status": "SUCCESS", "duration_seconds": 1.0, "parsed": {"summary": "", "simplicity_counterfactual": "", "residual_risks": []}},
+            ])
+            _, ce_skip_res, _ = cr.run_stage2_cross_exam("ctx", init_agg, d, d, 5, codex_reasoning="high", deadline=time.monotonic() + 1)
+            self.assertEqual(ce_skip_res[0]["reasoning_effort"], "high")
+
+    def test_v233_tiered_timeouts_and_env_parsing(self) -> None:
+        self.assertEqual(cr.DEFAULT_TIMEOUT, 540)
+        self.assertEqual(cr.DEEP_REVIEW_DEFAULT_TIMEOUT, 780)
+        self.assertEqual(cr.frc.DEFAULT_TEST_TIMEOUT, 240)
+        self.assertEqual(cr.frc.DEFAULT_CHECKS_TIMEOUT, 300)
+
+        with mock.patch.dict(os.environ, {"TEST_T_BAD": "abc", "TEST_T_LOW": "5", "TEST_T_OK": "660"}):
+            self.assertEqual(cr._env_int("TEST_T_BAD", 540), 540)
+            self.assertEqual(cr._env_int("TEST_T_LOW", 540), 540)
+            self.assertEqual(cr._env_int("TEST_T_OK", 540), 660)
+
+        with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_TIMEOUT": "600", "ADVERSARIAL_COUNCIL_DEEP_TIMEOUT": "900"}):
+            p = cr.build_parser()
+            self.assertEqual(p.parse_args(["plan-check"]).timeout, 600)
+            self.assertEqual(p.parse_args(["code-review"]).timeout, 600)
+            self.assertEqual(p.parse_args(["final-review"]).timeout, 900)
+            self.assertEqual(p.parse_args(["blind-council"]).timeout, 900)
+
+        with self.assertRaises(ValueError):
+            cr._validate_positive_timeouts(0)
+        with self.assertRaises(ValueError):
+            cr._validate_positive_timeouts(60, total_timeout=-1)
+        with self.assertRaises(ValueError):
+            cr._validate_positive_timeouts(60, checks_timeout=0)
+
+    def test_v233_host_config_opus_disabled_and_env_override(self) -> None:
+        self.assertTrue(cr.is_opus_available())
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "host_config.json"
+            cfg_path.write_text(json.dumps({"opus_available": False}), encoding="utf-8")
+
+            with mock.patch.object(cr, "HOST_CONFIG_PATH", cfg_path):
+                self.assertFalse(cr.is_opus_available())
+                fr_b, fr_note = cr.resolve_default_backends("final-review", None)
+                bc_b, bc_note = cr.resolve_default_backends("blind-council", None)
+                self.assertEqual(fr_b, ["codex", "gemini"])
+                self.assertEqual(bc_b, ["codex", "gemini"])
+                self.assertIsNotNone(fr_note)
+                self.assertIn("host_config.json", fr_note or "")
+                self.assertIsNotNone(bc_note)
+                self.assertIn("host_config.json", bc_note or "")
+
+                forced_b, forced_note = cr.resolve_default_backends("final-review", "codex,opus,gemini")
+                self.assertEqual(forced_b, ["codex", "opus", "gemini"])
+                self.assertIsNone(forced_note)
+
+                with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_DISABLE_OPUS": "0"}):
+                    self.assertTrue(cr.is_opus_available())
+
+                # Verify cmd_blind_council passes codex,gemini and logs the auto-skip note in report.md.
+                plan_p = d / "plan.md"
+                plan_p.write_text("# Plan\n", encoding="utf-8")
+                seen_backends = []
+
+                def fake_run(backends, **kwargs):
+                    seen_backends.extend(backends)
+                    return [
+                        {
+                            "backend": b,
+                            "backend_key": b,
+                            "model": "gpt-6.3-astra" if b == "codex" else "gemini-4-neon-xhigh",
+                            "ok": True,
+                            "status": "SUCCESS",
+                            "duration_seconds": 0.1,
+                            "parsed": {
+                                "verdict": "safe_to_ship",
+                                "summary": "s",
+                                "simplicity_counterfactual": "",
+                                "findings": [],
+                                "residual_risks": [],
+                                "checked_scope": [],
+                            },
+                        }
+                        for b in backends
+                    ]
+
+                run_dir = d / "bc_run"
+                run_dir.mkdir()
+                parser = cr.build_parser()
+                bc_args = parser.parse_args(
+                    ["blind-council", "--plan-file", str(plan_p), "--repo", str(d), "--no-prune", "--no-semantic-merge", "--no-cross-exam"]
+                )
+                with mock.patch.object(cr, "create_run_dir", return_value=run_dir), \
+                     mock.patch.object(cr, "run_backends_parallel", side_effect=fake_run):
+                    rc = cr.cmd_blind_council(bc_args)
+                self.assertEqual(rc, 0)
+                self.assertEqual(seen_backends, ["codex", "gemini"])
+                report_md = (run_dir / "report.md").read_text(encoding="utf-8")
+                self.assertIn("host_config.json", report_md)
+
+            # Env override disables Opus even when host_config.json is absent.
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_DISABLE_OPUS": "1"}):
+                self.assertFalse(cr.is_opus_available())
+
+            # Malformed JSON degrades safely to opus_available=True.
+            bad_cfg = d / "bad_host_config.json"
+            bad_cfg.write_text("{not-json", encoding="utf-8")
+            self.assertTrue(cr.is_opus_available(bad_cfg))
+
+    def test_v233_doctor_honors_opus_available_flag(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        gemini_only_models = "\n".join(
+            [
+                "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+                "gemini-4-carbon-high\tGemini Carbon (High)",
+                "gemini-4-neon-medium\tGemini Neon (Medium)",
+                "gemini-4-hydrogen-low\tGemini Hydrogen (Low)",
+                "gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)",
+            ]
+        )
+
+        def fake_subproc(cmd, **_kwargs):
+            if cmd[0] == "/fake/codex":
+                out = "codex-cli 0.177.4\n" if "--version" in cmd else "Logged in using ChatGPT\n"
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            if cmd[0] == "/fake/agy":
+                out = "1.6.1\n" if "--version" in cmd else (gemini_only_models + "\n")
+                return subprocess.CompletedProcess(cmd, 0, out, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+        def fake_which(name: str):
+            return {"codex": "/fake/codex", "agy": "/fake/agy"}.get(name)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_path = d / "host_config.json"
+            cfg_path.write_text(json.dumps({"host_variant": "no-opus", "opus_available": False}), encoding="utf-8")
+            ns = cr.build_parser().parse_args(["doctor"])
+
+            # With opus_available=false -> doctor passes with 5 Gemini models.
+            buf1 = io.StringIO()
+            with mock.patch.object(cr, "HOST_CONFIG_PATH", cfg_path), \
+                 mock.patch.object(cr, "resolve_binary", side_effect=fake_which), \
+                 mock.patch.object(cr.subprocess, "run", side_effect=fake_subproc), \
+                 redirect_stdout(buf1):
+                rc1 = cr.cmd_doctor(ns)
+            doc1 = json.loads(buf1.getvalue())
+            self.assertEqual(rc1, 0)
+            self.assertTrue(doc1["all_ok"])
+            self.assertTrue(doc1["agy_ok"])
+            self.assertFalse(doc1["opus_available"])
+            self.assertTrue(doc1["host_config_present"])
+            self.assertFalse(doc1["agy_models"]["claude-opus-5-5-high"])
+            self.assertTrue(doc1["agy_models"]["gemini-4-carbon-high"])
+            self.assertNotIn("claude-opus-5-5-high", doc1["agy_models_required"])
+
+            # Without host_config.json (opus_available=True) -> same Gemini-only list fails doctor.
+            buf2 = io.StringIO()
+            with mock.patch.object(cr, "resolve_binary", side_effect=fake_which), \
+                 mock.patch.object(cr.subprocess, "run", side_effect=fake_subproc), \
+                 redirect_stdout(buf2):
+                rc2 = cr.cmd_doctor(ns)
+            doc2 = json.loads(buf2.getvalue())
+            self.assertEqual(rc2, 1)
+            self.assertFalse(doc2["agy_ok"])
+            self.assertFalse(doc2["all_ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

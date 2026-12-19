@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["assessments"],
+  "properties": {
+    "assessments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "verdict", "rationale", "evidence"],
+        "properties": {
+          "finding_id": {
+            "type": "string"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": ["confirmed", "refuted", "needs_human"]
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
