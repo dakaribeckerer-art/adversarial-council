@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -2414,6 +2416,19 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
         self.assertEqual(pcol["framework"], "pytest")
         self.assertTrue(pcol["zero_executed"])
 
+        # Filtered pytest summary with deselected + ANSI color codes -> zero_executed=True (G-b37a2e).
+        pdes = frc.parse_test_output("\x1b[33m=== 1 skipped, 2 deselected in 0.03s ===\x1b[0m\n", "", 0)
+        self.assertEqual(pdes["framework"], "pytest")
+        self.assertEqual(pdes["counts"]["skipped"], 1)
+        self.assertEqual(pdes["counts"]["deselected"], 2)
+        self.assertEqual(pdes["executed"], 0)
+        self.assertTrue(pdes["zero_executed"])
+
+        ponly_des = frc.parse_test_output("======================== 3 deselected in 0.01s ========================\n", "", 5)
+        self.assertEqual(ponly_des["framework"], "pytest")
+        self.assertEqual(ponly_des["executed"], 0)
+        self.assertTrue(ponly_des["zero_executed"])
+
     def test_unittest_candidate_loop_retains_skipped_record_over_zero_ran(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
@@ -2449,6 +2464,30 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
             self.assertEqual(agg["verdict"], "ship_after_fixes")
             self.assertIn("zero-executed-test", note or "")
 
+            # Empty first candidate (tests/ -> rc=5) advances to scripts/ with real tests (G-084a19),
+            # while top-level zero_executed remains truthful on rc=5 when all candidates are empty (G-85a24a).
+            repo2 = Path(td) / "cand_order"
+            (repo2 / "tests").mkdir(parents=True)
+            (repo2 / "scripts").mkdir(parents=True)
+            (repo2 / "tests" / "test_empty.py").write_text("# 0 unittest methods\n", encoding="utf-8")
+            (repo2 / "scripts" / "test_real.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    def test_pass(self): self.assertEqual(2 * 2, 4)\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(frc, "_find_tool", return_value=None):
+                rec2 = frc.detect_and_run_tests(repo2, run_dir)
+            self.assertEqual(rec2["status"], "PASS")
+            self.assertEqual(rec2["parsed"]["executed"], 1)
+            self.assertFalse(rec2["zero_executed"])
+
+            repo3 = Path(td) / "all_empty"
+            (repo3 / "tests").mkdir(parents=True)
+            (repo3 / "tests" / "test_none.py").write_text("# empty\n", encoding="utf-8")
+            with mock.patch.object(frc, "_find_tool", return_value=None):
+                rec3 = frc.detect_and_run_tests(repo3, run_dir)
+            self.assertTrue(rec3["zero_executed"])
+
     def _init_git_repo(self, path: Path) -> None:
         subprocess.run(["git", "init", "-b", "main"], cwd=str(path), check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(path), check=True)
@@ -2462,10 +2501,12 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             nongit = Path(td) / "plain"
             nongit.mkdir()
-            self.assertIsNone(cr.capture_worktree_snapshot(nongit))
-            d_ng = cr.diff_worktree_snapshots(None, None)
+            ng_snap = cr.capture_worktree_snapshot(nongit)
+            self.assertEqual(ng_snap["state"], "non_git")
+            d_ng = cr.diff_worktree_snapshots(ng_snap, ng_snap)
             self.assertFalse(d_ng["checked"])
             self.assertFalse(d_ng["violated"])
+            self.assertFalse(cr.diff_worktree_snapshots(None, None)["checked"])
 
             repo = Path(td) / "repo"
             repo.mkdir()
@@ -2541,6 +2582,177 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
         parser = cr.build_parser()
         ns = parser.parse_args(["plan-check", "--plan-file", "-", "--no-worktree-check"])
         self.assertTrue(ns.no_worktree_check)
+        # codex-turn must NOT accept --no-worktree-check (G-c919f8).
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["codex-turn", "--no-worktree-check"])
+
+    def test_worktree_snapshot_asymmetric_timeout_permissions_rename_and_final_review_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            self._init_git_repo(repo)
+            (repo / "a.txt").write_text("dirty-a\n", encoding="utf-8")
+            (repo / "b.txt").write_text("dirty-b\n", encoding="utf-8")
+            pre = cr.capture_worktree_snapshot(repo)
+            self.assertEqual(pre["state"], "git")
+            self.assertTrue(pre["status_complete"])
+
+            # 1. Asymmetric git status timeout on post snapshot -> incomplete=True, violated=False (G-f25de3).
+            post_status_fail = {
+                "state": "git",
+                "root": pre["root"],
+                "head_oid": pre["head_oid"],
+                "head_oid_known": True,
+                "head_ref": pre["head_ref"],
+                "head_ref_known": True,
+                "status_map": {},
+                "status_complete": False,
+                "index_map": {},
+                "index_complete": False,
+                "fp_map": {},
+                "paths": {},
+                "snapshot_incomplete": True,
+                "reasons": ["git status timed out"],
+            }
+            d_to = cr.diff_worktree_snapshots(pre, post_status_fail)
+            self.assertTrue(d_to["checked"])
+            self.assertFalse(d_to["violated"])
+            self.assertTrue(d_to["incomplete"])
+            agg_to, _ = cr.apply_worktree_invariance_floor({"verdict": "safe_to_ship"}, d_to)
+            self.assertEqual(agg_to["verdict"], "ship_after_fixes")
+
+            # 2. Git -> non_git transition caught as violation (G-7c3c76).
+            d_lost = cr.diff_worktree_snapshots(pre, {"state": "non_git", "paths": {}})
+            self.assertTrue(d_lost["violated"])
+
+            # 3. Permission change (chmod +x) on already-dirty file detected (G-a9f3ac).
+            os.chmod(repo / "a.txt", 0o755)
+            post_chmod = cr.capture_worktree_snapshot(repo)
+            d_chmod = cr.diff_worktree_snapshots(pre, post_chmod)
+            self.assertTrue(d_chmod["violated"])
+            self.assertEqual(d_chmod["changed_paths"], ["a.txt"])
+
+            # 4. Rename records both destination and vacated source path (G-ba3d41).
+            subprocess.run(["git", "checkout", "--", "a.txt", "b.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "mv", "b.txt", "b_renamed.txt"], cwd=str(repo), check=True)
+            s_ren1 = cr.capture_worktree_snapshot(repo)
+            self.assertIn("b_renamed.txt", s_ren1["status_map"])
+            self.assertIn("b.txt", s_ren1["status_map"])
+            (repo / "b.txt").write_text("recreated at vacated path\n", encoding="utf-8")
+            s_ren2 = cr.capture_worktree_snapshot(repo)
+            d_ren = cr.diff_worktree_snapshots(s_ren1, s_ren2)
+            self.assertTrue(d_ren["violated"])
+            self.assertIn("b.txt", d_ren["changed_paths"])
+
+            # 5. Verdict basis banner attributes read_only_violation properly instead of lone P1 (G-47c97d).
+            fake_agg = {
+                "verdict": "do_not_ship",
+                "read_only_violation": True,
+                "checks_hard_failed": False,
+                "succeeded_backends": ["codex", "gemini"],
+                "succeeded_families": ["openai", "google"],
+                "failed_backends": [],
+                "stage2_failed_backends": [],
+                "stage2_incomplete_ids": [],
+                "partial": False,
+                "consensus_count": 0,
+                "lone_count": 1,
+                "semantic_merge_status": "skipped",
+                "severity_counts": {"P0": 0, "P1": 1, "P2": 0, "P3": 0},
+                "active_severity_counts": {"P0": 0, "P1": 1, "P2": 0, "P3": 0},
+                "active_consensus_blocking_p1": 0,
+                "active_lone_p1": 1,
+                "groups": [],
+                "simplicity_counterfactuals": {},
+            }
+            md_ro = cr.render_markdown_report("final-review", "HEAD", fake_agg, [], [], repo)
+            self.assertIn("read-only invariance guard", md_ro)
+            self.assertNotIn("driven solely by lone", md_ro)
+
+            # 6. cmd_final_review captures pre_snap BEFORE collect_final_review_evidence mutates worktree (G-d5e16e).
+            repo_fr = Path(td) / "repo_fr"
+            repo_fr.mkdir()
+            self._init_git_repo(repo_fr)
+
+            def _mutating_checks(**kwargs):
+                (repo_fr / "mutated_by_test.tmp").write_text("oops\n", encoding="utf-8")
+                return {
+                    "checks": [],
+                    "static_hints": [],
+                    "logs": [],
+                    "log_signal_count": 0,
+                    "hard_failures": [],
+                    "soft_failures": [],
+                    "evidence_markdown": "## Checks\nOK\n",
+                }
+
+            fake_backend_res = [
+                {
+                    "backend": "codex",
+                    "backend_key": "codex",
+                    "family": "openai",
+                    "model": "gpt-6.3-astra",
+                    "ok": True,
+                    "status": "SUCCESS",
+                    "duration_seconds": 0.1,
+                    "parsed": {"findings": [], "summary": "clean", "simplicity_counterfactual": "ok", "residual_risks": []},
+                }
+            ]
+            fr_args = cr.build_parser().parse_args([
+                "final-review",
+                "--repo", str(repo_fr),
+                "--backends", "codex",
+                "--no-cross-exam",
+                "--no-semantic-merge",
+                "--no-prune",
+            ])
+            out_buf = io.StringIO()
+            with mock.patch.object(frc, "collect_final_review_evidence", side_effect=_mutating_checks), mock.patch.object(
+                cr, "run_backends_parallel", return_value=fake_backend_res
+            ), contextlib.redirect_stdout(out_buf):
+                rc_fr = cr.cmd_final_review(fr_args)
+            self.assertEqual(rc_fr, 0)
+            fr_summary = json.loads(out_buf.getvalue())
+            self.assertTrue(fr_summary["read_only_violation"])
+            self.assertEqual(fr_summary["verdict"], "do_not_ship")
+            self.assertIn("mutated_by_test.tmp", fr_summary["worktree_changed_paths"])
+
+            # 7. UNBORN branch, DETACHED HEAD, byte-budget overflow, and dirty nested git repo (G-218e70, G-b63871, G-837925).
+            unborn = Path(td) / "unborn"
+            unborn.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(unborn), check=True)
+            s_unborn = cr.capture_worktree_snapshot(unborn)
+            self.assertEqual(s_unborn["head_oid"], "UNBORN")
+            self.assertTrue(s_unborn["head_oid_known"])
+            self.assertEqual(s_unborn["head_ref"], "refs/heads/main")
+            self.assertFalse(s_unborn["snapshot_incomplete"])
+
+            subprocess.run(["git", "checkout", "-q", "--detach"], cwd=str(repo_fr), check=True)
+            s_det = cr.capture_worktree_snapshot(repo_fr)
+            self.assertEqual(s_det["head_ref"], "DETACHED")
+            self.assertTrue(s_det["head_ref_known"])
+
+            # Byte budget overflow inside chunk read marks incomplete without false violation.
+            (repo_fr / "big.bin").write_bytes(b"x" * 2048)
+            s_byte_cap = cr.capture_worktree_snapshot(repo_fr, max_total_bytes=512)
+            self.assertTrue(s_byte_cap["snapshot_incomplete"])
+            d_byte = cr.diff_worktree_snapshots(s_byte_cap, s_byte_cap)
+            self.assertFalse(d_byte["violated"])
+            self.assertTrue(d_byte["incomplete"])
+
+            # Nested git dir / submodule dirty mutation detected.
+            nested = repo / "nested_sub"
+            nested.mkdir()
+            self._init_git_repo(nested)
+            (nested / "a.txt").write_text("sub-dirty-1\n", encoding="utf-8")
+            s_sub1 = cr.capture_worktree_snapshot(repo)
+            self.assertFalse(s_sub1["snapshot_incomplete"])
+            (nested / "a.txt").write_text("sub-dirty-2\n", encoding="utf-8")
+            s_sub2 = cr.capture_worktree_snapshot(repo)
+            d_sub = cr.diff_worktree_snapshots(s_sub1, s_sub2)
+            self.assertTrue(d_sub["violated"])
+            self.assertTrue(any(p.rstrip("/") == "nested_sub" for p in d_sub["changed_paths"]))
 
 
 if __name__ == "__main__":

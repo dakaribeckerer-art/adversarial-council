@@ -100,13 +100,14 @@ _LOG_SIGNAL_RE = re.compile(
 )
 
 # Test output parsing regexes (anchored pytest summary with optional === borders).
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"^\s*(?:=+\s*)?(?:\d+\s+(?:passed|failed|errors?|skipped|warnings?|xfailed|xpassed)(?:,\s*)?)+"
+    r"^\s*(?:=+\s*)?(?:\d+\s+(?:passed|failed|errors?|skipped|deselected|warnings?|xfailed|xpassed)(?:,\s*)?)+"
     r"(?:\s+in\s+[\d.]+s(?:\s*\([^)]*\))?)?(?:\s*=+)?\s*$",
     re.IGNORECASE,
 )
 _PYTEST_COUNT_TOKEN_RE = re.compile(
-    r"\b(\d+)\s+(passed|failed|errors?|skipped|warnings?|xfailed|xpassed)\b",
+    r"\b(\d+)\s+(passed|failed|errors?|skipped|deselected|warnings?|xfailed|xpassed)\b",
     re.IGNORECASE,
 )
 _UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+", re.MULTILINE)
@@ -168,6 +169,7 @@ def _run_git(repo_dir: Path, args: Sequence[str], timeout: int = 15) -> subproce
         text=True,
         errors="replace",
         stdin=subprocess.DEVNULL,
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
         timeout=timeout,
     )
 
@@ -1102,12 +1104,14 @@ def run_static_and_hallucination_checks(
 
 def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any]:
     """Extract counts, failure blocks, warnings, and anomalies across all test suites."""
-    combined = (stdout or "") + ("\n" + stderr if stderr else "")
+    raw_combined = (stdout or "") + ("\n" + stderr if stderr else "")
+    combined = _ANSI_ESCAPE_RE.sub("", raw_combined)
     counts: Dict[str, int] = {
         "passed": 0,
         "failed": 0,
         "errors": 0,
         "skipped": 0,
+        "deselected": 0,
         "xfailed": 0,
         "xpassed": 0,
         "warnings": 0,
@@ -1130,6 +1134,8 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
                     counts["errors"] += n
                 elif low == "skipped":
                     counts["skipped"] += n
+                elif low == "deselected":
+                    counts["deselected"] += n
                 elif low == "xfailed":
                     counts["xfailed"] += n
                 elif low == "xpassed":
@@ -1751,7 +1757,7 @@ def detect_and_run_tests(
                 rec["summary"] = "exit=0 contradicted by parsed failures: " + parsed["summary"]
             elif rc == 0 and parsed["anomalies"]:
                 rec["status"] = "WARN"
-            rec["zero_executed"] = bool(rc == 0 and parsed.get("zero_executed"))
+            rec["zero_executed"] = bool(parsed.get("zero_executed"))
         rec["parsed"] = parsed
         return rec
 
@@ -1786,16 +1792,14 @@ def detect_and_run_tests(
                 rec = _make_cmd_record("unittest", "tests", display, rc, out, err, to, dur)
                 rec = _reconcile_test_record(rec, parsed, rc, to)
                 last_rec = rec
-                if rc == 0 and parsed.get("zero_executed"):
-                    if first_skipped_rec is None and (parsed.get("counts", {}).get("skipped", 0) > 0):
-                        first_skipped_rec = rec
-                    continue
                 if (
-                    first_skipped_rec is not None
-                    and rc == 5
+                    rc in (0, 5)
+                    and parsed.get("zero_executed")
                     and parsed.get("counts", {}).get("failed", 0) == 0
                     and parsed.get("counts", {}).get("errors", 0) == 0
                 ):
+                    if rc == 0 and first_skipped_rec is None and (parsed.get("counts", {}).get("skipped", 0) > 0):
+                        first_skipped_rec = rec
                     continue
                 return rec
             if first_skipped_rec is not None:
