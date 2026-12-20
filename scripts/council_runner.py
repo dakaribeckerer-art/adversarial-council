@@ -828,7 +828,267 @@ def load_repo_guidelines(repo_dir: Path) -> str:
     return "\n\n".join(sections)
 
 
-def _run_git(repo_dir: Path, args: Sequence[str], timeout: int = 30) -> subprocess.CompletedProcess:
+WORKTREE_SNAP_MAX_FILES = 500
+WORKTREE_SNAP_MAX_TOTAL_BYTES = 50 * 1024 * 1024
+WORKTREE_SNAP_MAX_FILE_BYTES = 20 * 1024 * 1024
+WORKTREE_SNAP_TIMEOUT_S = 5.0
+
+
+def _fingerprint_worktree_path(full_path: Path, bytes_used: int, max_total_bytes: int) -> Tuple[str, int, bool]:
+    """Return (fingerprint, new_bytes_used, incomplete_flag) for one repo-relative path."""
+    try:
+        st = os.lstat(full_path)
+    except FileNotFoundError:
+        return "MISSING", bytes_used, False
+    except OSError as exc:
+        return f"ERR:{type(exc).__name__}", bytes_used, True
+
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return f"SYMLINK:{os.readlink(full_path)}", bytes_used, False
+        except OSError as exc:
+            return f"SYMLINK_ERR:{type(exc).__name__}", bytes_used, True
+    if stat.S_ISDIR(st.st_mode):
+        return "DIR", bytes_used, False
+    if not stat.S_ISREG(st.st_mode):
+        return f"SPECIAL:{st.st_mode}:{st.st_size}", bytes_used, False
+
+    if st.st_size > WORKTREE_SNAP_MAX_FILE_BYTES:
+        return f"LARGE:{st.st_size}:{st.st_mtime_ns}", bytes_used, False
+    if bytes_used + st.st_size > max_total_bytes:
+        return f"OVER_BUDGET:{st.st_size}:{st.st_mtime_ns}", bytes_used, True
+
+    h = hashlib.sha256()
+    read_bytes = 0
+    try:
+        with full_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                read_bytes += len(chunk)
+    except FileNotFoundError:
+        return "MISSING", bytes_used, False
+    except OSError as exc:
+        return f"ERR:{type(exc).__name__}", bytes_used, True
+    return f"SHA256:{read_bytes}:{h.hexdigest()}", bytes_used + read_bytes, False
+
+
+def _parse_porcelain_z_entries(raw: str) -> List[Tuple[str, str]]:
+    """Parse `git status --porcelain=v1 -z` into [(xy_status, path), ...]."""
+    parts = raw.split("\0")
+    entries: List[Tuple[str, str]] = []
+    i = 0
+    n = len(parts)
+    while i < n:
+        rec = parts[i]
+        if not rec or len(rec) < 4:
+            i += 1
+            continue
+        xy = rec[:2]
+        path = rec[3:]
+        entries.append((xy, path))
+        i += 2 if ("R" in xy or "C" in xy) else 1
+    return entries
+
+
+def capture_worktree_snapshot(
+    repo_dir: Path,
+    *,
+    max_files: int = WORKTREE_SNAP_MAX_FILES,
+    max_total_bytes: int = WORKTREE_SNAP_MAX_TOTAL_BYTES,
+    timeout_s: float = WORKTREE_SNAP_TIMEOUT_S,
+) -> Optional[Dict[str, Any]]:
+    """Capture bounded read-only snapshot of HEAD, branch ref, and dirty/untracked paths.
+
+    Returns None for non-git directories. Returns a dict with snapshot_incomplete=True
+    on git/IO errors or budget exhaustion.
+    """
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+
+    def _rem(cap: float = 3.0) -> float:
+        return max(0.2, min(cap, deadline - time.monotonic()))
+
+    try:
+        top = _run_git(repo_dir, ["rev-parse", "--show-toplevel"], timeout=_rem())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {"snapshot_incomplete": True, "reasons": [f"git toplevel check failed: {exc}"], "paths": {}}
+    if top.returncode != 0:
+        if "not a git repository" in (top.stderr or "").lower():
+            return None
+        return {
+            "snapshot_incomplete": True,
+            "reasons": [f"git toplevel error (rc={top.returncode}): {(top.stderr or '').strip()[:160]}"],
+            "paths": {},
+        }
+    root = Path(top.stdout.strip())
+    incomplete = False
+    reasons: List[str] = []
+
+    head_oid = "UNKNOWN"
+    try:
+        hp = _run_git(root, ["rev-parse", "--verify", "HEAD"], timeout=_rem())
+        head_oid = hp.stdout.strip() if (hp.returncode == 0 and hp.stdout.strip()) else "UNBORN"
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        incomplete = True
+        reasons.append(f"git HEAD check failed: {exc}")
+
+    head_ref = "UNKNOWN"
+    try:
+        rp = _run_git(root, ["symbolic-ref", "-q", "HEAD"], timeout=_rem())
+        head_ref = rp.stdout.strip() if (rp.returncode == 0 and rp.stdout.strip()) else "DETACHED"
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        incomplete = True
+        reasons.append(f"git symbolic-ref failed: {exc}")
+
+    try:
+        sp = _run_git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], timeout=_rem())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "root": str(root),
+            "head_oid": head_oid,
+            "head_ref": head_ref,
+            "paths": {},
+            "snapshot_incomplete": True,
+            "reasons": [*reasons, f"git status failed: {exc}"],
+        }
+    if sp.returncode != 0:
+        return {
+            "root": str(root),
+            "head_oid": head_oid,
+            "head_ref": head_ref,
+            "paths": {},
+            "snapshot_incomplete": True,
+            "reasons": [*reasons, f"git status error (rc={sp.returncode}): {(sp.stderr or '').strip()[:160]}"],
+        }
+
+    entries = _parse_porcelain_z_entries(sp.stdout)
+    if len(entries) > max_files:
+        incomplete = True
+        reasons.append(f"dirty/untracked file count exceeded snapshot cap ({len(entries)} > {max_files})")
+        entries = entries[:max_files]
+
+    tracked_paths = [p for xy, p in entries if xy != "??"]
+    index_oids: Dict[str, str] = {}
+    if tracked_paths and deadline > time.monotonic():
+        try:
+            lp = _run_git(root, ["ls-files", "-s", "-z", "--", *tracked_paths], timeout=_rem())
+            if lp.returncode == 0 and lp.stdout:
+                for rec in lp.stdout.split("\0"):
+                    if not rec or "\t" not in rec:
+                        continue
+                    meta, p = rec.split("\t", 1)
+                    cols = meta.split()
+                    if len(cols) >= 2:
+                        index_oids[p] = f"{cols[0]}:{cols[1]}"
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            incomplete = True
+            reasons.append(f"git ls-files failed: {exc}")
+
+    path_fps: Dict[str, Tuple[str, str, str]] = {}
+    bytes_used = 0
+    for xy, rel_path in entries:
+        if time.monotonic() >= deadline:
+            incomplete = True
+            reasons.append(f"snapshot time budget exceeded ({timeout_s:.1f}s)")
+            break
+        fp, bytes_used, path_incomplete = _fingerprint_worktree_path(root / rel_path, bytes_used, max_total_bytes)
+        if path_incomplete:
+            incomplete = True
+            reasons.append(f"incomplete fingerprint for {rel_path}: {fp}")
+        path_fps[rel_path] = (xy, index_oids.get(rel_path, ""), fp)
+
+    return {
+        "root": str(root),
+        "head_oid": head_oid,
+        "head_ref": head_ref,
+        "paths": path_fps,
+        "snapshot_incomplete": incomplete,
+        "reasons": reasons,
+    }
+
+
+def diff_worktree_snapshots(
+    pre: Optional[Dict[str, Any]],
+    post: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compare two worktree snapshots and localize any mutation."""
+    if pre is None or post is None:
+        return {"checked": False, "violated": False, "incomplete": False, "changed_paths": [], "reasons": []}
+
+    reasons: List[str] = []
+    incomplete = bool(pre.get("snapshot_incomplete") or post.get("snapshot_incomplete"))
+    if incomplete:
+        reasons.extend(list(pre.get("reasons") or []))
+        reasons.extend(list(post.get("reasons") or []))
+
+    changed_paths: List[str] = []
+    if pre.get("head_oid") != post.get("head_oid"):
+        reasons.append(f"HEAD changed ({pre.get('head_oid')} -> {post.get('head_oid')})")
+    if pre.get("head_ref") != post.get("head_ref"):
+        reasons.append(f"branch ref changed ({pre.get('head_ref')} -> {post.get('head_ref')})")
+
+    pre_paths = pre.get("paths") or {}
+    post_paths = post.get("paths") or {}
+    for p in sorted(set(pre_paths.keys()) | set(post_paths.keys())):
+        if pre_paths.get(p) != post_paths.get(p):
+            changed_paths.append(p)
+
+    violated = (
+        bool(changed_paths)
+        or pre.get("head_oid") != post.get("head_oid")
+        or pre.get("head_ref") != post.get("head_ref")
+    )
+    if changed_paths:
+        reasons.append("modified/added/removed paths: " + ", ".join(changed_paths[:20]))
+    return {
+        "checked": True,
+        "violated": violated,
+        "incomplete": incomplete,
+        "changed_paths": changed_paths,
+        "reasons": reasons,
+    }
+
+
+def apply_worktree_invariance_floor(
+    aggregated: Dict[str, Any],
+    wt_diff: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Apply read-only invariance floor without masking verdict=='error'."""
+    out = dict(aggregated)
+    out["read_only_violation"] = bool(wt_diff.get("violated"))
+    out["worktree_changed_paths"] = list(wt_diff.get("changed_paths") or [])
+    out["worktree_snapshot_incomplete"] = bool(wt_diff.get("incomplete"))
+
+    if not wt_diff.get("checked"):
+        return out, None
+
+    if wt_diff.get("violated"):
+        detail = "; ".join(wt_diff.get("reasons") or []) or "working tree changed during review"
+        note = (
+            f"Read-only violation detected ({detail}). "
+            "Note: concurrent IDE/user saves during the run can also trigger this check; "
+            "pass --no-worktree-check if intentional."
+        )
+        if out.get("verdict") != "error":
+            prev = out.get("verdict")
+            out["verdict"] = "do_not_ship"
+            if prev != "do_not_ship":
+                note += f" Verdict floored at `do_not_ship` (was `{prev}`)."
+        return out, note
+
+    if wt_diff.get("incomplete"):
+        detail = "; ".join(wt_diff.get("reasons") or []) or "snapshot incomplete"
+        note = f"Worktree invariance snapshot incomplete ({detail}); `safe_to_ship` blocked."
+        if out.get("verdict") == "safe_to_ship":
+            out["verdict"] = "ship_after_fixes"
+        return out, note
+
+    return out, None
+
+
+def _run_git(repo_dir: Path, args: Sequence[str], timeout: float = 30) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_dir),
@@ -3513,7 +3773,7 @@ def apply_checks_verdict_floor(
     if soft and out.get("verdict") == "safe_to_ship":
         out["verdict"] = "ship_after_fixes"
         note = (
-            f"Lint/type checks failed ({', '.join(soft)}); verdict raised from `safe_to_ship` "
+            f"Lint/type/zero-executed-test checks flagged ({', '.join(soft)}); verdict raised from `safe_to_ship` "
             "to `ship_after_fixes`."
         )
         return out, note
@@ -3544,6 +3804,8 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         prune_old_runs(active_run_dir=run_dir)
     total_budget = args.total_timeout if getattr(args, "total_timeout", 0) else (args.timeout + DEFAULT_TOTAL_OVERHEAD)
     deadline = time.monotonic() + total_budget
+    no_wt = bool(getattr(args, "no_worktree_check", False))
+    pre_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
     results = run_backends_parallel(
         backends=backends,
         prompt=prompt,
@@ -3556,6 +3818,8 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         gemini_model=gemini_model,
         deadline=deadline,
     )
+    post_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
+    wt_diff = diff_worktree_snapshots(pre_snap, post_snap)
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
         results,
@@ -3566,6 +3830,9 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         meta_out=merge_meta,
     )
     aggregated = finalize_aggregation(groups, results, semantic_merge_status=sm_status)
+    aggregated, wt_note = apply_worktree_invariance_floor(aggregated, wt_diff)
+    if wt_note:
+        extra_notes.append(wt_note)
     summary_payload = {
         "schema_version": 2,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -3619,6 +3886,8 @@ def cmd_code_review(args: argparse.Namespace) -> int:
         prune_old_runs(active_run_dir=run_dir)
     total_budget = args.total_timeout if getattr(args, "total_timeout", 0) else (args.timeout + DEFAULT_TOTAL_OVERHEAD)
     deadline = time.monotonic() + total_budget
+    no_wt = bool(getattr(args, "no_worktree_check", False))
+    pre_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
     results = run_backends_parallel(
         backends=backends,
         prompt=prompt,
@@ -3631,6 +3900,8 @@ def cmd_code_review(args: argparse.Namespace) -> int:
         gemini_model=gemini_model,
         deadline=deadline,
     )
+    post_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
+    wt_diff = diff_worktree_snapshots(pre_snap, post_snap)
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
         results,
@@ -3641,6 +3912,9 @@ def cmd_code_review(args: argparse.Namespace) -> int:
         meta_out=merge_meta,
     )
     aggregated = finalize_aggregation(groups, results, semantic_merge_status=sm_status)
+    aggregated, wt_note = apply_worktree_invariance_floor(aggregated, wt_diff)
+    if wt_note:
+        extra_notes.append(wt_note)
     summary_payload = {
         "schema_version": 2,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -3727,6 +4001,8 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
     run_dir = create_run_dir("blind-council")
     if not getattr(args, "no_prune", False):
         prune_old_runs(active_run_dir=run_dir)
+    no_wt = bool(getattr(args, "no_worktree_check", False))
+    pre_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
     results = run_backends_parallel(
         backends=backends,
         prompt=prompt,
@@ -3775,6 +4051,8 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
                 full_diff=full_diff_for_s2,
                 static_context=static_ctx_for_s2,
             )
+    post_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
+    wt_diff = diff_worktree_snapshots(pre_snap, post_snap)
     aggregated = (
         finalize_aggregation(
             groups,
@@ -3788,6 +4066,9 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
         if (ce_results or skipped_reason)
         else initial_agg
     )
+    aggregated, wt_note = apply_worktree_invariance_floor(aggregated, wt_diff)
+    if wt_note:
+        extra_notes.append(wt_note)
 
     summary_payload = {
         "schema_version": 2,
@@ -3936,6 +4217,8 @@ def cmd_final_review(args: argparse.Namespace) -> int:
     total_budget = args.total_timeout if args.total_timeout else (args.timeout + DEEP_TOTAL_OVERHEAD)
     deadline = time.monotonic() + total_budget
 
+    no_wt = bool(getattr(args, "no_worktree_check", False))
+    pre_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
     results = run_backends_parallel(
         backends=backends,
         prompt=prompt,
@@ -4000,6 +4283,8 @@ def cmd_final_review(args: argparse.Namespace) -> int:
                 static_context=static_ctx_for_s2,
             )
 
+    post_snap = None if no_wt else capture_worktree_snapshot(repo_dir)
+    wt_diff = diff_worktree_snapshots(pre_snap, post_snap)
     aggregated = (
         finalize_aggregation(
             groups,
@@ -4016,6 +4301,9 @@ def cmd_final_review(args: argparse.Namespace) -> int:
     aggregated, override_note = apply_checks_verdict_floor(aggregated, checks_result)
     if override_note:
         extra_notes.append(override_note)
+    aggregated, wt_note = apply_worktree_invariance_floor(aggregated, wt_diff)
+    if wt_note:
+        extra_notes.append(wt_note)
 
     summary_payload = {
         "schema_version": 2,
@@ -4603,6 +4891,11 @@ def _add_common_runtime_args(parser: argparse.ArgumentParser) -> None:
         "--no-prune",
         action="store_true",
         help="Skip automatic pruning of old /tmp run directories",
+    )
+    parser.add_argument(
+        "--no-worktree-check",
+        action="store_true",
+        help="Disable pre/post read-only working-tree snapshot invariance check",
     )
 
 

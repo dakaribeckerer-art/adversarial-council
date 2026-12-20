@@ -124,6 +124,10 @@ _JEST_TESTS_LINE_RE = re.compile(r"^\s*Tests:.*$", re.MULTILINE | re.IGNORECASE)
 _JEST_PASS_RE = re.compile(r"(\d+)\s+passed", re.IGNORECASE)
 _JEST_FAIL_RE = re.compile(r"(\d+)\s+failed", re.IGNORECASE)
 _JEST_SKIP_RE = re.compile(r"(\d+)\s+skipped", re.IGNORECASE)
+_PYTEST_ZERO_LINE_RE = re.compile(
+    r"^\s*(?:=+\s*)?(?:no tests ran(?:\s+in\s+[\d.]+s)?|collected\s+0\s+items(?:\s*/\s*0\s+errors?)?)(?:\s*=+)?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
@@ -1104,6 +1108,8 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
         "failed": 0,
         "errors": 0,
         "skipped": 0,
+        "xfailed": 0,
+        "xpassed": 0,
         "warnings": 0,
     }
     matched_frameworks: List[str] = []
@@ -1124,8 +1130,14 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
                     counts["errors"] += n
                 elif low == "skipped":
                     counts["skipped"] += n
+                elif low == "xfailed":
+                    counts["xfailed"] += n
+                elif low == "xpassed":
+                    counts["xpassed"] += n
                 elif low.startswith("warning"):
                     counts["warnings"] += n
+    elif _PYTEST_ZERO_LINE_RE.search(combined):
+        matched_frameworks.append("pytest")
 
     # 2. unittest: inspect only the anchored OK/FAILED status line immediately after each `Ran N tests in ...`.
     ran_matches = list(_UNITTEST_RAN_RE.finditer(combined))
@@ -1202,9 +1214,20 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
         framework = "mixed"
 
     anomalies: List[str] = []
-    total_seen = counts["passed"] + counts["failed"] + counts["errors"] + counts["skipped"]
-    if framework != "generic" and total_seen == 0:
-        anomalies.append("0 tests ran")
+    executed = (
+        counts["passed"]
+        + counts["failed"]
+        + counts["errors"]
+        + counts["xfailed"]
+        + counts["xpassed"]
+    )
+    total_seen = executed + counts["skipped"]
+    zero_executed = framework != "generic" and executed == 0
+    if zero_executed:
+        if total_seen == 0:
+            anomalies.append("0 tests ran")
+        else:
+            anomalies.append("all tests skipped (0 executed)")
     elif total_seen > 0 and counts["skipped"] * 10 > total_seen * 3:
         anomalies.append(f"high skip ratio ({counts['skipped']}/{total_seen} skipped)")
     if exit_code == 0 and stderr and re.search(r"\b(?:Traceback|ERROR|FATAL)\b", stderr):
@@ -1226,10 +1249,13 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
 
     parts = []
     if total_seen > 0:
-        parts.append(
+        summary_bits = (
             f"passed={counts['passed']}, failed={counts['failed']}, "
             f"errors={counts['errors']}, skipped={counts['skipped']}"
         )
+        if counts["xfailed"] or counts["xpassed"]:
+            summary_bits += f", xfailed={counts['xfailed']}, xpassed={counts['xpassed']}"
+        parts.append(summary_bits)
         if counts["warnings"]:
             parts.append(f"warnings={counts['warnings']}")
     else:
@@ -1240,6 +1266,8 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
     return {
         "framework": framework,
         "counts": counts,
+        "executed": executed,
+        "zero_executed": zero_executed,
         "anomalies": anomalies,
         "summary": ", ".join(parts),
         "excerpt": excerpt,
@@ -1723,6 +1751,7 @@ def detect_and_run_tests(
                 rec["summary"] = "exit=0 contradicted by parsed failures: " + parsed["summary"]
             elif rc == 0 and parsed["anomalies"]:
                 rec["status"] = "WARN"
+            rec["zero_executed"] = bool(rc == 0 and parsed.get("zero_executed"))
         rec["parsed"] = parsed
         return rec
 
@@ -1744,6 +1773,7 @@ def detect_and_run_tests(
         ut_cands = _find_unittest_candidates(repo_dir, deadline=deadline, max_candidates=3)
         if ut_cands:
             last_rec: Optional[Dict[str, Any]] = None
+            first_skipped_rec: Optional[Dict[str, Any]] = None
             for idx, ut_dir in enumerate(ut_cands):
                 eff_t = _remaining_timeout()
                 if eff_t <= 0 or (idx > 0 and eff_t < 5):
@@ -1756,8 +1786,20 @@ def detect_and_run_tests(
                 rec = _make_cmd_record("unittest", "tests", display, rc, out, err, to, dur)
                 rec = _reconcile_test_record(rec, parsed, rc, to)
                 last_rec = rec
-                if not (rc == 0 and "0 tests ran" in parsed["anomalies"]):
-                    return rec
+                if rc == 0 and parsed.get("zero_executed"):
+                    if first_skipped_rec is None and (parsed.get("counts", {}).get("skipped", 0) > 0):
+                        first_skipped_rec = rec
+                    continue
+                if (
+                    first_skipped_rec is not None
+                    and rc == 5
+                    and parsed.get("counts", {}).get("failed", 0) == 0
+                    and parsed.get("counts", {}).get("errors", 0) == 0
+                ):
+                    continue
+                return rec
+            if first_skipped_rec is not None:
+                return first_skipped_rec
             if last_rec is not None:
                 return last_rec
             return _budget_exhausted_rec()
@@ -1923,8 +1965,15 @@ def collect_final_review_evidence(
     soft_failures = [
         c["name"]
         for c in checks
-        if c["kind"] in ("lint", "typecheck")
-        and c["status"] in ("FAIL", "TIMEOUT", "ERROR")
+        if (
+            c["kind"] in ("lint", "typecheck")
+            and c["status"] in ("FAIL", "TIMEOUT", "ERROR")
+        )
+        or (
+            c["kind"] == "tests"
+            and c["status"] == "WARN"
+            and bool(c.get("zero_executed"))
+        )
     ]
 
     md_lines: List[str] = [

@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import council_runner as cr  # noqa: E402
+import final_review_checks as frc  # noqa: E402
 
 _MODULE_PATCHES = []
 
@@ -2383,6 +2384,163 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertFalse(doc2["agy_ok"])
             self.assertFalse(doc2["all_ok"])
+
+
+class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
+    def test_parse_test_output_xfailed_xpassed_and_zero_lines(self) -> None:
+        # 1 xpassed counts as executed (NOT zero_executed).
+        px = frc.parse_test_output("1 xpassed in 0.05s\n", "", 0)
+        self.assertEqual(px["framework"], "pytest")
+        self.assertEqual(px["executed"], 1)
+        self.assertFalse(px["zero_executed"])
+
+        pxf = frc.parse_test_output("2 xfailed, 1 skipped in 0.05s\n", "", 0)
+        self.assertEqual(pxf["executed"], 2)
+        self.assertFalse(pxf["zero_executed"])
+
+        # All skipped -> zero_executed=True with explicit anomaly.
+        pskip = frc.parse_test_output("=== 3 skipped in 0.02s ===\n", "", 0)
+        self.assertEqual(pskip["executed"], 0)
+        self.assertTrue(pskip["zero_executed"])
+        self.assertIn("all tests skipped (0 executed)", pskip["anomalies"])
+
+        # Explicit no tests ran / collected 0 items without numeric tokens.
+        pno = frc.parse_test_output("=== no tests ran in 0.01s ===\n", "", 0)
+        self.assertEqual(pno["framework"], "pytest")
+        self.assertTrue(pno["zero_executed"])
+        self.assertIn("0 tests ran", pno["anomalies"])
+
+        pcol = frc.parse_test_output("collected 0 items\n", "", 0)
+        self.assertEqual(pcol["framework"], "pytest")
+        self.assertTrue(pcol["zero_executed"])
+
+    def test_unittest_candidate_loop_retains_skipped_record_over_zero_ran(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "tests").mkdir()
+            (repo / "scripts").mkdir()
+            (repo / "tests" / "test_skip.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    @unittest.skip('os')\n    def test_s(self): pass\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "test_empty.py").write_text("# empty\n", encoding="utf-8")
+            run_dir = repo / "_run"
+            run_dir.mkdir()
+            with mock.patch.object(frc, "_find_tool", return_value=None):
+                ev = frc.collect_final_review_evidence(
+                    repo,
+                    [],
+                    "",
+                    run_dir,
+                    no_checks=False,
+                    skip_repo_check=True,
+                    is_nongit=False,
+                    checks_timeout=60,
+                )
+            test_rec = next(c for c in ev["checks"] if c["kind"] == "tests")
+            self.assertEqual(test_rec["status"], "WARN")
+            self.assertTrue(test_rec["zero_executed"])
+            self.assertIn("all tests skipped (0 executed)", test_rec["summary"])
+            self.assertIn("unittest", ev["soft_failures"])
+            self.assertEqual(ev["hard_failures"], [])
+
+            agg, note = cr.apply_checks_verdict_floor({"verdict": "safe_to_ship"}, ev)
+            self.assertEqual(agg["verdict"], "ship_after_fixes")
+            self.assertIn("zero-executed-test", note or "")
+
+    def _init_git_repo(self, path: Path) -> None:
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(path), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(path), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(path), check=True)
+        (path / "a.txt").write_text("v1\n", encoding="utf-8")
+        (path / "b.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(path), check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(path), check=True, capture_output=True)
+
+    def test_worktree_snapshot_dirty_localization_head_switch_symlink_and_nongit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nongit = Path(td) / "plain"
+            nongit.mkdir()
+            self.assertIsNone(cr.capture_worktree_snapshot(nongit))
+            d_ng = cr.diff_worktree_snapshots(None, None)
+            self.assertFalse(d_ng["checked"])
+            self.assertFalse(d_ng["violated"])
+
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            self._init_git_repo(repo)
+            sub = repo / "sub"
+            sub.mkdir()
+
+            # Both a.txt and b.txt dirty before snapshot; only a.txt changes during review.
+            (repo / "a.txt").write_text("dirty1\n", encoding="utf-8")
+            (repo / "b.txt").write_text("dirty1\n", encoding="utf-8")
+            (repo / "link").symlink_to("a.txt")
+            pre = cr.capture_worktree_snapshot(sub)
+            self.assertIsNotNone(pre)
+            assert pre is not None
+            self.assertFalse(pre["snapshot_incomplete"])
+            self.assertEqual(cr.diff_worktree_snapshots(pre, pre)["violated"], False)
+
+            (repo / "a.txt").write_text("dirty2\n", encoding="utf-8")
+            post = cr.capture_worktree_snapshot(sub)
+            diff_a = cr.diff_worktree_snapshots(pre, post)
+            self.assertTrue(diff_a["violated"])
+            self.assertEqual(diff_a["changed_paths"], ["a.txt"])
+
+            # Symlink retarget and untracked deletion detected.
+            (repo / "link").unlink()
+            (repo / "link").symlink_to("b.txt")
+            post_link = cr.capture_worktree_snapshot(repo)
+            diff_link = cr.diff_worktree_snapshots(post, post_link)
+            self.assertIn("link", diff_link["changed_paths"])
+
+            # Clean-to-clean HEAD / branch switch caught.
+            subprocess.run(["git", "add", "a.txt", "b.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-m", "c1"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "link").unlink()
+            s_clean1 = cr.capture_worktree_snapshot(repo)
+            subprocess.run(["git", "checkout", "-b", "other"], cwd=str(repo), check=True, capture_output=True)
+            (repo / "c.txt").write_text("c\n", encoding="utf-8")
+            subprocess.run(["git", "add", "c.txt"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-m", "c2"], cwd=str(repo), check=True, capture_output=True)
+            s_clean2 = cr.capture_worktree_snapshot(repo)
+            diff_head = cr.diff_worktree_snapshots(s_clean1, s_clean2)
+            self.assertTrue(diff_head["violated"])
+            self.assertTrue(any("HEAD changed" in r for r in diff_head["reasons"]))
+            self.assertTrue(any("branch ref changed" in r for r in diff_head["reasons"]))
+
+            # Preserve verdict=='error' when zero backends succeed.
+            err_agg, err_note = cr.apply_worktree_invariance_floor({"verdict": "error"}, diff_head)
+            self.assertEqual(err_agg["verdict"], "error")
+            self.assertTrue(err_agg["read_only_violation"])
+            self.assertIsNotNone(err_note)
+
+            # Non-error verdict floored to do_not_ship.
+            ok_agg, ok_note = cr.apply_worktree_invariance_floor({"verdict": "safe_to_ship"}, diff_head)
+            self.assertEqual(ok_agg["verdict"], "do_not_ship")
+            self.assertIn("--no-worktree-check", ok_note or "")
+
+    def test_worktree_snapshot_budget_overflow_and_cli_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_git_repo(repo)
+            (repo / "u1.txt").write_text("1234567890", encoding="utf-8")
+            (repo / "u2.txt").write_text("1234567890", encoding="utf-8")
+            snap = cr.capture_worktree_snapshot(repo, max_files=1)
+            assert snap is not None
+            self.assertTrue(snap["snapshot_incomplete"])
+            d = cr.diff_worktree_snapshots(snap, snap)
+            self.assertFalse(d["violated"])
+            self.assertTrue(d["incomplete"])
+            agg, _ = cr.apply_worktree_invariance_floor({"verdict": "safe_to_ship"}, d)
+            self.assertEqual(agg["verdict"], "ship_after_fixes")
+            self.assertTrue(agg["worktree_snapshot_incomplete"])
+
+        parser = cr.build_parser()
+        ns = parser.parse_args(["plan-check", "--plan-file", "-", "--no-worktree-check"])
+        self.assertTrue(ns.no_worktree_check)
 
 
 if __name__ == "__main__":
