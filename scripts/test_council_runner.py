@@ -2759,6 +2759,45 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
             self.assertTrue(d_sub["violated"])
             self.assertTrue(any(p.rstrip("/") == "nested_sub" for p in d_sub["changed_paths"]))
 
+            # 8. Asymmetric nested repo HEAD probe failure -> incomplete=True, violated=False (Pass 2 G-d2710b).
+            orig_run_git = cr._run_git
+
+            def _nested_head_fail(cwd_arg, git_args, **kw):
+                if Path(cwd_arg).resolve() == nested.resolve() and git_args[:2] == ["rev-parse", "--verify"]:
+                    return subprocess.CompletedProcess(["git", *git_args], 128, "", "fatal: index lock transient error\n")
+                return orig_run_git(cwd_arg, git_args, **kw)
+
+            with mock.patch.object(cr, "_run_git", side_effect=_nested_head_fail):
+                s_sub_head_err = cr.capture_worktree_snapshot(repo)
+            self.assertTrue(s_sub_head_err["snapshot_incomplete"])
+            d_sub_err = cr.diff_worktree_snapshots(s_sub2, s_sub_head_err)
+            self.assertFalse(d_sub_err["violated"])
+            self.assertTrue(d_sub_err["incomplete"])
+            agg_sub_err, _ = cr.apply_worktree_invariance_floor({"verdict": "safe_to_ship"}, d_sub_err)
+            self.assertEqual(agg_sub_err["verdict"], "ship_after_fixes")
+
+            # 9. Non-UTF-8 / surrogateescape changed path serializes cleanly into summary.json and report.md (Pass 2 G-2114af).
+            surrogate_path = os.fsdecode(b"bad-\xff-name.txt")
+            d_non_utf8 = cr.diff_worktree_snapshots(
+                s_sub2,
+                {
+                    **s_sub2,
+                    "status_map": {**s_sub2["status_map"], surrogate_path: "??"},
+                    "fp_map": {**s_sub2["fp_map"], surrogate_path: "SHA256:0644:1:deadbeef"},
+                },
+            )
+            self.assertTrue(d_non_utf8["violated"])
+            agg_nu, note_nu = cr.apply_worktree_invariance_floor(dict(fake_agg), d_non_utf8)
+            rd_nu = Path(td) / "artifacts_non_utf8"
+            rd_nu.mkdir()
+            md_nu = cr.render_markdown_report(
+                "final-review", "HEAD", agg_nu, [], [], repo, extra_notes=[note_nu] if note_nu else []
+            )
+            cr._save_run_artifacts(rd_nu, [], [], agg_nu, md_nu)
+            saved_sum = json.loads((rd_nu / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(any("\\udcff" in p or "bad-" in p for p in saved_sum["worktree_changed_paths"]))
+            self.assertIn("bad-", (rd_nu / "report.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

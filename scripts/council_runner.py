@@ -706,9 +706,34 @@ def create_run_dir(prefix: str) -> Path:
     return run_dir
 
 
+def _escape_surrogates(text: str) -> str:
+    """Replace lone UTF-16 surrogates (from os.fsdecode) with printable \\udcXX escapes."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _sanitize_surrogates(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _escape_surrogates(obj)
+    if isinstance(obj, list):
+        return [_sanitize_surrogates(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_surrogates(x) for x in obj]
+    if isinstance(obj, dict):
+        return {
+            (_escape_surrogates(k) if isinstance(k, str) else k): _sanitize_surrogates(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    safe_payload = _sanitize_surrogates(payload)
+    tmp_path.write_text(json.dumps(safe_payload, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(str(tmp_path), str(path))
 
 
@@ -833,6 +858,68 @@ WORKTREE_SNAP_MAX_TOTAL_BYTES = 50 * 1024 * 1024
 WORKTREE_SNAP_TIMEOUT_S = 5.0
 
 
+def _probe_git_head(
+    repo_dir: Path,
+    *,
+    deadline: float,
+    max_call_timeout: Optional[float] = None,
+) -> Tuple[str, bool, str, bool, List[str]]:
+    """Observe branch ref and HEAD OID, distinguishing UNBORN branches from failed probes."""
+    reasons: List[str] = []
+
+    def _rem() -> Optional[float]:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            return None
+        return min(max_call_timeout, r) if max_call_timeout is not None else r
+
+    head_ref = "UNKNOWN"
+    head_ref_known = False
+    rem_ref = _rem()
+    if rem_ref is None:
+        reasons.append("snapshot time budget exhausted before git symbolic-ref")
+    else:
+        try:
+            rp = _run_git(repo_dir, ["symbolic-ref", "-q", "HEAD"], timeout=rem_ref)
+            if rp.returncode == 0 and rp.stdout.strip():
+                head_ref = rp.stdout.strip()
+                head_ref_known = True
+            elif rp.returncode == 1 and not (rp.stderr or "").strip():
+                head_ref = "DETACHED"
+                head_ref_known = True
+            else:
+                reasons.append(f"git symbolic-ref error (rc={rp.returncode}): {(rp.stderr or '').strip()[:160]}")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            reasons.append(f"git symbolic-ref failed: {exc}")
+
+    head_oid = "UNKNOWN"
+    head_oid_known = False
+    rem_head = _rem()
+    if rem_head is None:
+        reasons.append("snapshot time budget exhausted before git rev-parse HEAD")
+    else:
+        try:
+            hp = _run_git(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=rem_head)
+            if hp.returncode == 0 and hp.stdout.strip():
+                head_oid = hp.stdout.strip()
+                head_oid_known = True
+            else:
+                herr = (hp.stderr or "").lower()
+                if (
+                    head_ref_known
+                    and head_ref != "DETACHED"
+                    and ("needed a single revision" in herr or "unknown revision" in herr)
+                ):
+                    head_oid = "UNBORN"
+                    head_oid_known = True
+                else:
+                    reasons.append(f"git HEAD verify error (rc={hp.returncode}): {(hp.stderr or '').strip()[:160]}")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            reasons.append(f"git HEAD check failed: {exc}")
+
+    return head_ref, head_ref_known, head_oid, head_oid_known, reasons
+
+
 def _fingerprint_worktree_path(
     full_path: Path,
     bytes_used: int,
@@ -863,15 +950,15 @@ def _fingerprint_worktree_path(
     if stat.S_ISDIR(st.st_mode):
         # Nested git repo / submodule: inspect HEAD and dirty files within budget (max depth 1).
         if _sub_depth == 0 and (full_path / ".git").exists():
-            rem = eff_deadline - time.monotonic()
-            if rem <= 0:
-                return "SUBMODULE_DEADLINE", bytes_used, True
+            sub_ref, sub_ref_ok, sub_head, sub_head_ok, _ = _probe_git_head(
+                full_path, deadline=eff_deadline, max_call_timeout=2.0
+            )
+            if not sub_ref_ok or not sub_head_ok:
+                return f"SUBMODULE_HEAD_INCOMPLETE:{sub_head}", bytes_used, True
+            rem2 = eff_deadline - time.monotonic()
+            if rem2 <= 0:
+                return f"SUBMODULE_INCOMPLETE:{sub_head}", bytes_used, True
             try:
-                hp = _run_git(full_path, ["rev-parse", "--verify", "HEAD"], timeout=min(2.0, rem))
-                sub_head = hp.stdout.strip() if (hp.returncode == 0 and hp.stdout.strip()) else "UNBORN_OR_ERR"
-                rem2 = eff_deadline - time.monotonic()
-                if rem2 <= 0:
-                    return f"SUBMODULE_INCOMPLETE:{sub_head}", bytes_used, True
                 sp = _run_git_bytes(
                     full_path,
                     ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
@@ -885,7 +972,9 @@ def _fingerprint_worktree_path(
             if len(sub_entries) > WORKTREE_SNAP_MAX_FILES:
                 return f"SUBMODULE_CAP:{sub_head}:{len(sub_entries)}", bytes_used, True
             sub_digest = hashlib.sha256()
-            sub_digest.update(sub_head.encode("utf-8", errors="surrogateescape") + b"\0")
+            sub_digest.update(
+                f"{sub_ref}\0{sub_head}\0".encode("utf-8", errors="surrogateescape")
+            )
             cur_bytes = bytes_used
             for s_xy, s_rel in sub_entries:
                 if time.monotonic() >= eff_deadline:
@@ -1020,58 +1109,11 @@ def capture_worktree_snapshot(
         }
 
     root = Path(top.stdout.strip())
-    incomplete = False
-    reasons: List[str] = []
-
-    head_ref = "UNKNOWN"
-    head_ref_known = False
-    rem_ref = _rem_or_none()
-    if rem_ref is None:
-        incomplete = True
-        reasons.append("snapshot time budget exhausted before git symbolic-ref")
-    else:
-        try:
-            rp = _run_git(root, ["symbolic-ref", "-q", "HEAD"], timeout=rem_ref)
-            if rp.returncode == 0 and rp.stdout.strip():
-                head_ref = rp.stdout.strip()
-                head_ref_known = True
-            elif rp.returncode == 1 and not (rp.stderr or "").strip():
-                head_ref = "DETACHED"
-                head_ref_known = True
-            else:
-                incomplete = True
-                reasons.append(f"git symbolic-ref error (rc={rp.returncode}): {(rp.stderr or '').strip()[:160]}")
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            incomplete = True
-            reasons.append(f"git symbolic-ref failed: {exc}")
-
-    head_oid = "UNKNOWN"
-    head_oid_known = False
-    rem_head = _rem_or_none()
-    if rem_head is None:
-        incomplete = True
-        reasons.append("snapshot time budget exhausted before git rev-parse HEAD")
-    else:
-        try:
-            hp = _run_git(root, ["rev-parse", "--verify", "HEAD"], timeout=rem_head)
-            if hp.returncode == 0 and hp.stdout.strip():
-                head_oid = hp.stdout.strip()
-                head_oid_known = True
-            else:
-                herr = (hp.stderr or "").lower()
-                if (
-                    head_ref_known
-                    and head_ref != "DETACHED"
-                    and ("needed a single revision" in herr or "unknown revision" in herr)
-                ):
-                    head_oid = "UNBORN"
-                    head_oid_known = True
-                else:
-                    incomplete = True
-                    reasons.append(f"git HEAD verify error (rc={hp.returncode}): {(hp.stderr or '').strip()[:160]}")
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            incomplete = True
-            reasons.append(f"git HEAD check failed: {exc}")
+    head_ref, head_ref_known, head_oid, head_oid_known, head_reasons = _probe_git_head(
+        root, deadline=deadline
+    )
+    incomplete = not (head_ref_known and head_oid_known)
+    reasons: List[str] = list(head_reasons)
 
     rem_st = _rem_or_none()
     if rem_st is None:
@@ -1322,9 +1364,11 @@ def diff_worktree_snapshots(
             if pre_paths.get(p) != post_paths.get(p)
         ]
 
+    changed_paths = [_escape_surrogates(p) for p in changed_paths]
     violated = bool(changed_paths) or head_changed or ref_changed
     if changed_paths:
         reasons.append("modified/added/removed paths: " + ", ".join(changed_paths[:20]))
+    reasons = [_escape_surrogates(r) for r in reasons]
     return {
         "checked": True,
         "violated": violated,
@@ -3863,7 +3907,7 @@ def _save_run_artifacts(
         _atomic_write_json(run_dir / f"{r.get('backend_key', r['backend'])}.json", r)
     if cross_exam_results:
         _atomic_write_json(run_dir / "cross_exam.json", list(cross_exam_results))
-    (run_dir / "report.md").write_text(report_md, encoding="utf-8")
+    (run_dir / "report.md").write_text(_escape_surrogates(report_md), encoding="utf-8")
     # Write summary.json LAST atomically as completion marker for stats/pruning.
     _atomic_write_json(run_dir / "summary.json", summary_payload)
 
