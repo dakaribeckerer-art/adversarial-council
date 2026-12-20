@@ -7,7 +7,6 @@
   "suggestedPrompts": [
     "/final-review Run a thorough post-implementation audit with checks, logs, Codex, Opus 5.5, and Carbon High",
     "/plan-check Critique the current plan, RFC, postmortem, or research doc (max 2 passes, use --recheck on Pass 2)",
-    "/cross-review Run a fast read-only diff review on uncommitted git changes",
-    "/blind-council Run a blind 3-vendor council with Stage 2 cross-exam on a concrete draft or diff"
+    "/cross-review Run a fast read-only diff review on uncommitted git changes"
   ]
 }

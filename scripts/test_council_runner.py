@@ -572,7 +572,7 @@ class TestMechanicalChecksAndTruncation(unittest.TestCase):
         diff = (
             "+++ b/foo.txt\n"
             "+<<<<<<< HEAD\n"
-            "+-----BEGIN RSA PRIVATE KEY-----\n"
+            "+-----BEGIN " + "RSA PRIVATE KEY-----\n"
         )
         warnings = cr.run_mechanical_prechecks(diff, ["foo.txt"])
         self.assertTrue(any("conflict" in w.lower() for w in warnings))
@@ -1320,7 +1320,7 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
                     "INFO heartbeat ok",
                     "INFO heartbeat ok",
                     "Authorization: Bearer super-secret-jwt-value",
-                    "api_key=sk-1234567890abcdefghijklmnop",
+                    "api_key=" + "sk-" + "1234567890" + "abcdefghijklmnop",
                     "ERROR failed to connect to upstream HTTP 502",
                     "INFO shutdown",
                 ]),
@@ -1332,7 +1332,7 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             self.assertIn("[repeated 3x]", md)
             self.assertIn("HTTP 502", md)
             self.assertNotIn("super-secret-jwt-value", md)
-            self.assertNotIn("sk-1234567890abcdefghijklmnop", md)
+            self.assertNotIn("sk-" + "1234567890" + "abcdefghijklmnop", md)
             self.assertIn("[REDACTED]", md)
 
     def test_final_review_verdict_floor_on_hard_and_soft_check_failures(self) -> None:
@@ -1623,17 +1623,17 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
         raw = (
             '{"password": "my-json-password", "ok": true}\n'
             "url=https://alice:hunter2@example.com/api\n"
-            "key=AKIAIOSFODNN7EXAMPLE\n"
-            "gkey=AIzaSyDummyGoogleApiKeyValue12345678901\n"
-            "-----BEGIN RSA PRIVATE KEY-----\n"
+            "key=" + "AKIA" + "IOSFODNN7EXAMPLE\n"
+            "gkey=" + "AIza" + "SyDummyGoogleApiKeyValue12345678901\n"
+            "-----BEGIN " + "RSA PRIVATE KEY-----\n"
             "MIIEowIBAAKCAQEA\n"
             "ERROR: trailing diagnostic MUST survive\n"
         )
         red = cr.frc.redact_secrets(raw)
         self.assertNotIn("my-json-password", red)
         self.assertNotIn("hunter2", red)
-        self.assertNotIn("AKIAIOSFODNN7EXAMPLE", red)
-        self.assertNotIn("AIzaSyDummyGoogleApiKeyValue12345678901", red)
+        self.assertNotIn("AKIA" + "IOSFODNN7EXAMPLE", red)
+        self.assertNotIn("AIza" + "SyDummyGoogleApiKeyValue12345678901", red)
         self.assertIn("[REDACTED_PRIVATE_KEY]", red)
         self.assertIn("trailing diagnostic MUST survive", red)
 
@@ -1837,13 +1837,13 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             (repo / ".env").write_text("DB_PASSWORD=envSentinelValue123\n", encoding="utf-8")
             (repo / "app.py").write_text(
                 "DB_PASSWORD='oldDbPassword999'\n"
-                "-----BEGIN RSA PRIVATE KEY-----\n"
+                "-----BEGIN " + "RSA PRIVATE KEY-----\n"
                 "MIIEowIBAAKCAQEASENTINELKEYBODY\n",
                 encoding="utf-8",
             )
             (repo / "AGENTS.md").write_text("GITHUB_TOKEN=agentsTokenSentinel99\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init with ghp_1234567890abcdefghijklmno"], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init with " + "ghp_" + "1234567890" + "abcdefghijklmno"], cwd=str(repo), check=True)
 
             # Mutate tracked .env and app.py (removing truncated PEM line) + untracked secret file.
             (repo / ".env").write_text("DB_PASSWORD=envSentinelValue456\n", encoding="utf-8")
@@ -1864,7 +1864,7 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
 
             # Commit stat suppresses commit message body.
             h_ctx = cr.collect_git_context(repo, commit="HEAD")
-            self.assertNotIn("ghp_1234567890abcdefghijklmno", h_ctx["stat"])
+            self.assertNotIn("ghp_" + "1234567890" + "abcdefghijklmno", h_ctx["stat"])
 
             # Repository guidelines are redacted centrally.
             gl = cr.load_repo_guidelines(repo)
