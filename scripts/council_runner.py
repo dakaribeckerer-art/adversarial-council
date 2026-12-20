@@ -72,9 +72,9 @@ BACKEND_FAMILIES: Dict[str, str] = {
     "opus": "anthropic",
     "gemini": "google",
 }
-SEMANTIC_MERGE_MODEL = "gemini-4-hydrogen-low"
-BRIDGE_MODEL = "gemini-4-hydrogen-medium"
-COLLECTOR_MODEL = "gemini-4-hydrogen-medium"
+SEMANTIC_MERGE_MODEL = "gemini-helium-low"
+BRIDGE_MODEL = "gemini-helium-medium"
+COLLECTOR_MODEL = "gemini-helium-medium"
 STAGE2_GEMINI_MODEL = "gemini-4-neon-medium"
 STAGE2_OPUS_MODEL = "claude-opus-5-5-medium"
 OPUS_AGY_MODELS: Tuple[str, ...] = (BACKEND_MODELS["opus"], STAGE2_OPUS_MODEL)
@@ -5189,7 +5189,7 @@ def _add_common_runtime_args(
     parser.add_argument(
         "--no-semantic-merge",
         action="store_true",
-        help="Disable optional gemini-4-hydrogen-low semantic clustering",
+        help="Disable optional gemini-helium-low semantic clustering",
     )
     parser.add_argument(
         "--no-prune",

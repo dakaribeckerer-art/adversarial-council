@@ -1,8 +1,8 @@
 {
   "name": "adversarial-council",
   "displayName": "Adversarial Council",
-  "version": "2.3.3",
-  "description": "Cross-vendor read-only plan/doc critique, fast git diff review, evidence-first post-implementation final review (tests, linters, logs + conditional Hydrogen Medium collector + Carbon High + zero-Opus Stage 2), blind 3-vendor council, and Swarm attack-defense war-room powered by Codex CLI (gpt-6.3-astra, effort=high/xhigh), Gemini 4 Carbon (High) for /final-review, Gemini 4 Neon (XHigh/Medium), and Claude Opus 5.5 (High/Medium).",
+  "version": "2.3.4",
+  "description": "Cross-vendor read-only plan/doc critique, fast git diff review, evidence-first post-implementation final review (tests, linters, logs + conditional Helium Medium collector + Carbon High + zero-Opus Stage 2), blind 3-vendor council, and Swarm attack-defense war-room powered by Codex CLI (gpt-6.3-astra, effort=high/xhigh), Gemini 4 Carbon (High) for /final-review, Gemini 4 Neon (XHigh/Medium), Gemini Helium (Medium/Low), and Claude Opus 5.5 (High/Medium).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/final-review Run a thorough post-implementation audit with checks, logs, Codex, Opus 5.5, and Carbon High",

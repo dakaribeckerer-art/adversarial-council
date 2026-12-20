@@ -2,7 +2,7 @@
 name: final-review
 description: >-
   Thorough, evidence-first post-implementation audit after coding is complete.
-  Conditionally uses a forked Swarm collector on Gemini 4 Hydrogen (Medium) for
+  Conditionally uses a forked Swarm collector on Gemini Helium (Medium) for
   long sessions or log discovery, runs non-mutating syntax, AST/comment static
   checks, check-only linters/typecheckers, safe local unit tests, and redacted
   log slicing once, then audits across Codex (gpt-6.3-astra, effort=xhigh/high),
@@ -19,11 +19,11 @@ Run a thorough, **evidence-first post-implementation audit** after a feature, bu
 With minimal user input (literally `/final-review`), this command:
 1. Gathers implementation intent and acceptance criteria (`spec.md`):
    - **Short/medium sessions without external log discovery, and Pass 2 (`--recheck`)**: coordinator writes 10–25 lines directly on its warm KV cache and passes `--spec-file -` (0 extra cold-prefill tokens).
-   - **Long multi-turn sessions or when local runtime/service logs must be discovered**: forks a lightweight **`@collector`** Swarm worker on **`gemini-4-hydrogen-medium`** (`fork="coordinator"`), then terminates it immediately.
+   - **Long multi-turn sessions or when local runtime/service logs must be discovered**: forks a lightweight **`@collector`** Swarm worker on **`gemini-helium-medium`** (`fork="coordinator"`), then terminates it immediately.
 2. Runs **one** deterministic verification pass in `council_runner.py final-review` (auto git scope or non-git static snapshot, syntax, AST/comment-scoped anti-hallucination scan, check-only linters/typecheckers, safe local unit tests with output reconciliation, redacted log slicing).
 3. Audits code + live evidence across **Codex** (`gpt-6.3-astra`, `effort=xhigh` on clean Pass 1 / `high` on `--recheck`, hard check failures & Stage 2), **Claude Opus 5.5 (High)**, and **Gemini 4 Carbon (High)** (`gemini-4-carbon-high`) with zero-Opus **Stage 2 cross-examination** (`codex (high) <-> gemini-4-neon-medium`, `opus -> codex + gemini`; `claude-opus-5-5-medium` runs in Stage 2 ONLY when no non-Opus peer survived or to corroborate a single-peer refutation of a lone `P0`).
 
-This skill **explicitly instructs you to call the `swarm` tool** ONLY for the optional conditional forked `gemini-4-hydrogen-medium` `@collector` step below when the user explicitly invoked `/final-review`.
+This skill **explicitly instructs you to call the `swarm` tool** ONLY for the optional conditional forked `gemini-helium-medium` `@collector` step below when the user explicitly invoked `/final-review`.
 
 ## When to use / When NOT to use
 
@@ -45,7 +45,7 @@ This skill **explicitly instructs you to call the `swarm` tool** ONLY for the op
 
 ## Procedure
 
-### Stage 0 — Context Preparation (Conditional `@collector` on `gemini-4-hydrogen-medium`)
+### Stage 0 — Context Preparation (Conditional `@collector` on `gemini-helium-medium`)
 
 1. **Inline fast path (preferred for short/medium sessions, no external log discovery, and ALL `--recheck` passes)**:
    - Coordinator writes a concise 10–25 line intent/acceptance summary directly and passes it via `--spec-file -` heredoc in Stage 1 (zero extra model calls, reuses warm KV cache).
@@ -56,7 +56,7 @@ This skill **explicitly instructs you to call the `swarm` tool** ONLY for the op
      swarm(
        action="add",
        name="collector",
-       model="gemini-4-hydrogen-medium",
+       model="gemini-helium-medium",
        fork="coordinator",
        workspace="inherit",
        brief=(

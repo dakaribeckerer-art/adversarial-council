@@ -1,8 +1,8 @@
-# Adversarial Council (`v2.3.3`)
+# Adversarial Council (`v2.3.4`)
 
 Cross-vendor, strictly read-only plan/doc critique, fast git diff review, evidence-first post-implementation audit (`/final-review`), blind 3-model council, and native Antigravity Swarm attack-defense war-room.
 
-Powered by **Codex CLI** (`gpt-6.3-astra`), **Gemini 4 Carbon / Neon / Hydrogen** via Antigravity (`agy`), and **Claude Opus 5.5** via `agy` (optional `--no-opus` profile for Gemini-only accounts).
+Powered by **Codex CLI** (`gpt-6.3-astra`), **Gemini 4 Carbon / Neon & Gemini Helium** via Antigravity (`agy`), and **Claude Opus 5.5** via `agy` (optional `--no-opus` profile for Gemini-only accounts).
 
 ---
 
@@ -56,7 +56,7 @@ Install the adversarial-council plugin from https://github.com/dakaribeckerer-ar
 | --- | --- | --- |
 | Plan, RFC, postmortem, architecture doc, or research prompt (no git diff) | `/plan-check` (max 2 passes; `--recheck` on Pass 2) | `/cross-review` (git code only) |
 | Fast mid-task / pre-commit git diff check (no tests) | `/cross-review` (max 2 passes; `--recheck` on Pass 2) | `/final-review` (heavier, includes Opus + tests) |
-| **Everything is implemented** — check tests, linters, logs, logic bugs, inconsistencies, hallucinations, minor bugs | `/final-review` (auto scope + non-git support + conditional `gemini-4-hydrogen-medium` collector + 3-vendor + zero-Opus Stage 2) | `/war-room` or `/cross-review` |
+| **Everything is implemented** — check tests, linters, logs, logic bugs, inconsistencies, hallucinations, minor bugs | `/final-review` (auto scope + non-git support + conditional `gemini-helium-medium` collector + 3-vendor + zero-Opus Stage 2) | `/war-room` or `/cross-review` |
 | High-stakes 3-vendor sign-off on a concrete draft or diff | `/blind-council` | Mixing with `/grill-me` or running on a 1-line idea |
 | Contested trade-offs or competing hypotheses | `/war-room` | Routine "is it done?" audits |
 
@@ -66,7 +66,7 @@ Install the adversarial-council plugin from https://github.com/dakaribeckerer-ar
 | --- | --- | --- | --- | --- |
 | `/plan-check` | Plan / RFC / postmortem / architecture / research doc critique (`--plan-file -`) | `codex` (`gpt-6.3-astra`, `effort=high`) + `Gemini 4 Neon (XHigh)` (add `--backends codex,opus,gemini` for irreversible plans) | ~4–9 min (max `720s`) | Compact verdict in chat + raw report in `/tmp/adversarial-council-*` |
 | `/cross-review` | Fast defect-first **git code** review (`--uncommitted`, `--base`, `--commit`, `--files`) | `codex` (`gpt-6.3-astra`, `effort=high`) + `Gemini 4 Neon (XHigh)` (add `--backends codex,opus,gemini` for critical/security changes) | ~4–9 min (max `720s`) | Compact verdict in chat + raw report in `/tmp/adversarial-council-*` |
-| `/final-review` | Evidence-first post-implementation audit (auto git scope or non-git static snapshot, syntax, AST/comment anti-hallucination scan, linters/typecheckers, safe local tests, redacted logs) | Conditional `gemini-4-hydrogen-medium` collector + `codex` (`effort=xhigh` clean Pass 1; `high` on `--recheck`/hard failures) + `Claude Opus 5.5 (High)` + `Gemini 4 Carbon (High)` + zero-Opus Stage 2 (`codex (high) <-> gemini-4-neon-medium`) | ~8–15 min (max budget `~23 min`: `300s` checks + `15s` logs + `1080s` LLM) | Structured report in chat + `checks.json`, `evidence.md`, `report.md` |
+| `/final-review` | Evidence-first post-implementation audit (auto git scope or non-git static snapshot, syntax, AST/comment anti-hallucination scan, linters/typecheckers, safe local tests, redacted logs) | Conditional `gemini-helium-medium` collector + `codex` (`effort=xhigh` clean Pass 1; `high` on `--recheck`/hard failures) + `Claude Opus 5.5 (High)` + `Gemini 4 Carbon (High)` + zero-Opus Stage 2 (`codex (high) <-> gemini-4-neon-medium`) | ~8–15 min (max budget `~23 min`: `300s` checks + `15s` logs + `1080s` LLM) | Structured report in chat + `checks.json`, `evidence.md`, `report.md` |
 | `/blind-council` | Blind parallel review across 3 model families + Stage 2 cross-exam of lone `P0`/`P1` findings | `codex` (`gpt-6.3-astra`, `effort=xhigh` Pass 1; `high` `--recheck`) + `Claude Opus 5.5 (High)` + `Gemini 4 Neon (XHigh)` | ~8–15 min (max `1080s`) | Full Markdown artifact + short verdict in chat |
 | `/war-room` | Multi-round attack-defense debate in native Antigravity Swarm (max 2 rounds, 3rd only for disputed `P0`/`P1`) | `@attacker-opus` + `@attacker-codex` (stateful `codex-turn`) vs `@defender` (`Gemini 4 Neon XHigh`) | Interactive | Full Markdown artifact + escalated decisions in chat |
 

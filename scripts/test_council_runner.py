@@ -1205,9 +1205,11 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
     def test_skill_docs_and_manifest_v230_guardrails(self) -> None:
         plugin_root = SCRIPT_DIR.parent
         manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "2.3.3")
+        self.assertEqual(manifest["version"], "2.3.4")
         fr_skill = (plugin_root / "skills" / "final-review" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("gemini-4-carbon-high", fr_skill)
+        self.assertIn("gemini-helium-medium", fr_skill)
+        self.assertNotIn("hydrogen", fr_skill.lower())
 
         schema = json.loads(cr.FINAL_REVIEW_SCHEMA_PATH.read_text(encoding="utf-8"))
         self.assertFalse(schema["additionalProperties"])
@@ -2331,13 +2333,16 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
 
+        self.assertEqual(cr.SEMANTIC_MERGE_MODEL, "gemini-helium-low")
+        self.assertEqual(cr.BRIDGE_MODEL, "gemini-helium-medium")
+        self.assertEqual(cr.COLLECTOR_MODEL, "gemini-helium-medium")
         gemini_only_models = "\n".join(
             [
                 "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
                 "gemini-4-carbon-high\tGemini Carbon (High)",
                 "gemini-4-neon-medium\tGemini Neon (Medium)",
-                "gemini-4-hydrogen-low\tGemini Hydrogen (Low)",
-                "gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)",
+                "gemini-helium-low\tGemini Helium (Low)",
+                "gemini-helium-medium\tGemini Helium (Medium)",
             ]
         )
 

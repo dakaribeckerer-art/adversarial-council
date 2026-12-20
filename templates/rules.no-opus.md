@@ -26,6 +26,6 @@ Invoke them **ONLY** when the user explicitly triggers one of the slash commands
 
 ### 3. Swarm boundary
 
-NEVER launch `swarm` automatically. Start a Swarm board ONLY when the user explicitly invokes `/war-room`, a multi-round Swarm attack-defense debate, or `/final-review` (strictly for its optional conditional forked `gemini-4-hydrogen-medium` `@collector` step).
+NEVER launch `swarm` automatically. Start a Swarm board ONLY when the user explicitly invokes `/war-room`, a multi-round Swarm attack-defense debate, or `/final-review` (strictly for its optional conditional forked `gemini-helium-medium` `@collector` step).
 
-For `/war-room` on hosts without `claude-opus-5-5-high`, substitute `@attacker-gemini` on `gemini-4-carbon-high` alongside `@attacker-codex` (`gemini-4-hydrogen-medium` bridge -> `codex-turn`) vs `@defender` on `gemini-4-neon-xhigh`, and clean up all 3 workers on every exit path.
+For `/war-room` on hosts without `claude-opus-5-5-high`, substitute `@attacker-gemini` on `gemini-4-carbon-high` alongside `@attacker-codex` (`gemini-helium-medium` bridge -> `codex-turn`) vs `@defender` on `gemini-4-neon-xhigh`, and clean up all 3 workers on every exit path.

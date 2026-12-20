@@ -56,7 +56,7 @@ Stress-test an implementation plan, RFC, spec, architecture/methodology document
      - `--gemini-model <slug>` to override the default `gemini-4-neon-xhigh`.
      - `--focus "<risk area>"` if the user names specific concerns.
      - `--timeout 540` (default per-backend timeout) and `--total-timeout 720` (default `timeout + 180`).
-     - `--no-semantic-merge` to disable fast `gemini-4-hydrogen-low` clustering; `--no-prune` to skip `/tmp` pruning; `--no-worktree-check` to skip the pre/post read-only working-tree invariance check.
+     - `--no-semantic-merge` to disable fast `gemini-helium-low` clustering; `--no-prune` to skip `/tmp` pruning; `--no-worktree-check` to skip the pre/post read-only working-tree invariance check.
 3. **Verify disputed findings**:
    - Reviewers batch fast read-only reads/grep (AT MOST 8–10 tool calls, no test suites/slow shell or `memory_*` handoffs) and consolidate symptoms by root cause without dropping any real `P0`/`P1` blocker; consensus is computed by independent vendor family (never self-confirming).
    - For any **lone** or surprising `P0`/`P1` finding (and whenever `Verdict basis` notes lone-only `do_not_ship`), quickly read the referenced repository file/config read-only to confirm whether it is real or a false positive. Mark unverified claims clearly.

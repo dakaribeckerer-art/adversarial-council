@@ -23,4 +23,4 @@ Invoke them **ONLY** when the user explicitly triggers one of the slash commands
 
 ### 3. Swarm boundary
 
-NEVER launch `swarm` automatically. Start a Swarm board ONLY when the user explicitly invokes `/war-room`, a multi-round Swarm attack-defense debate, or `/final-review` (strictly for its optional conditional forked `gemini-4-hydrogen-medium` `@collector` step).
+NEVER launch `swarm` automatically. Start a Swarm board ONLY when the user explicitly invokes `/war-room`, a multi-round Swarm attack-defense debate, or `/final-review` (strictly for its optional conditional forked `gemini-helium-medium` `@collector` step).

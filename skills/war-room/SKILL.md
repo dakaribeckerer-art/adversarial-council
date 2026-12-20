@@ -43,7 +43,7 @@ Spawn these 3 workers in parallel. Keep all briefs clear, read-only, and explici
    - In Round 1, post ONLY to `@coordinator` (blind from Codex): up to **6** highest-impact root-cause findings numbered `O1..O6` with severity (`P0`–`P3`), category, exact location (`path:line` or plan section), concrete failure scenario, verified evidence, suggested fix, and one **Simplicity / YAGNI** challenge.
    - Wait for `@coordinator` to wake you for Round 2.
 
-2. **`attacker-codex`** (`model: "gemini-4-hydrogen-medium"`):
+2. **`attacker-codex`** (`model: "gemini-helium-medium"`):
    - Role: Lightweight bridge worker invoking stateful local Codex (`gpt-6.3-astra`, isolated `CODEX_HOME`). Calling `council_runner.py codex-turn` ONLY as this designated bridge worker inside a user-initiated `/war-room` is explicitly permitted.
    - Instructions: You are a faithful bridge to Codex CLI — never edit files, never invent findings of your own.
    - In Round 1: write a concise attack prompt referencing `/tmp/adversarial-council-warroom-<id>/target.md` and `<cwd>` (requesting up to **6** highest-impact root-cause findings) to `/tmp/adversarial-council-warroom-<id>/codex_r1.txt`, then execute:
