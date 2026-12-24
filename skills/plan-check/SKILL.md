@@ -30,7 +30,7 @@ Stress-test an implementation plan, RFC, spec, architecture/methodology document
 ## Rules
 
 - **Anti-recursion**: Never run this skill when `ADVERSARIAL_COUNCIL_NESTED=1` or `ADVERSARIAL_COUNCIL_DISABLE=1` is set, when executing inside a reviewer prompt (`[ADVERSARIAL-COUNCIL-REVIEWER]`), inside configured external orchestrator harnesses (`ADVERSARIAL_COUNCIL_HARNESS_VARS`), or inside a Swarm worker.
-- **Exit code handling**: `exit 2` means blocked by recursion/harness guard; `exit 3` (`busy: true`) means another council run holds the lock — wait/retry or report busy, NEVER treat `exit 3` as a pass.
+- **Exit code handling**: `exit 2` means blocked by recursion/harness/unsafe-lock guard; `exit 3` (`busy: true`, with `busy_reason` and `holders`) means all concurrency slots (`default: 3`) are busy or a deploy barrier is active — wait/retry or report busy, NEVER treat `exit 3` as a pass.
 - **Quota handling (`QUOTA_EXHAUSTED`)**: If a backend fails with `QUOTA_EXHAUSTED`, report it explicitly and proceed with surviving backends (for `opus`, use `--backends codex,gemini`).
 - **Strict read-only**: Never modify repository files or the plan file during this check.
 - **Output language**: Present the final verdict matching the user's language.
@@ -56,6 +56,7 @@ Stress-test an implementation plan, RFC, spec, architecture/methodology document
      - `--gemini-model <slug>` to override the default `gemini-4-neon-xhigh`.
      - `--focus "<risk area>"` if the user names specific concerns.
      - `--timeout 540` (default per-backend timeout) and `--total-timeout 720` (default `timeout + 180`).
+     - `--max-concurrent <N>` to override the concurrency slot pool size (`1..16`, default `3`; env: `ADVERSARIAL_COUNCIL_MAX_CONCURRENT`).
      - `--no-semantic-merge` to disable fast `gemini-helium-low` clustering; `--no-prune` to skip `/tmp` pruning; `--no-worktree-check` to skip the pre/post read-only working-tree invariance check.
 3. **Verify disputed findings**:
    - Reviewers batch fast read-only reads/grep (AT MOST 8–10 tool calls, no test suites/slow shell or `memory_*` handoffs) and consolidate symptoms by root cause without dropping any real `P0`/`P1` blocker; consensus is computed by independent vendor family (never self-confirming).

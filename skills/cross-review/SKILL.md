@@ -25,7 +25,7 @@ Run a fast, defect-first, strictly **read-only** code review of **git code/confi
 ## Rules
 
 - **Anti-recursion**: Never run this skill when `ADVERSARIAL_COUNCIL_NESTED=1` or `ADVERSARIAL_COUNCIL_DISABLE=1` is set, when executing inside a reviewer prompt (`[ADVERSARIAL-COUNCIL-REVIEWER]`), inside configured external orchestrator harnesses (`ADVERSARIAL_COUNCIL_HARNESS_VARS`), or inside a Swarm worker.
-- **Exit code handling**: `exit 2` means blocked by recursion/harness guard; `exit 3` (`busy: true`) means another council run holds the lock — wait/retry or report busy, NEVER treat `exit 3` as a pass.
+- **Exit code handling**: `exit 2` means blocked by recursion/harness/unsafe-lock guard; `exit 3` (`busy: true`, with `busy_reason` and `holders`) means all concurrency slots (`default: 3`) are busy or a deploy barrier is active — wait/retry or report busy, NEVER treat `exit 3` as a pass.
 - **Quota handling (`QUOTA_EXHAUSTED`)**: Report exhausted quota explicitly and proceed with surviving backends (`--backends codex,gemini` if `opus` is exhausted).
 - **Strict read-only**: Do not modify code, run deploy scripts, or commit changes during review.
 - **Output language**: Present the final verdict matching the user's language.
@@ -43,7 +43,7 @@ Run a fast, defect-first, strictly **read-only** code review of **git code/confi
      --repo "<active-repo-or-cwd>" \
      --uncommitted
    ```
-   - Optional flags: `--recheck` (Pass 2 convergence mode — verify prior P0/P1 fixes and regressions only), `--prior-summary <pass1_run_dir>/summary.json`, `--backends codex,opus,gemini` (add Opus 5.5 for critical/security changes; keep `codex,gemini` for `--recheck`), `--codex-model <slug>` (default `gpt-6.3-astra`), `--codex-reasoning <effort>` (default `high`), `--gemini-model <slug>` (default `gemini-4-neon-xhigh`), `--focus "<area>"`, `--timeout 540` (default), `--total-timeout 720`, `--no-semantic-merge`, `--no-prune`, `--no-worktree-check`.
+   - Optional flags: `--recheck` (Pass 2 convergence mode — verify prior P0/P1 fixes and regressions only), `--prior-summary <pass1_run_dir>/summary.json`, `--backends codex,opus,gemini` (add Opus 5.5 for critical/security changes; keep `codex,gemini` for `--recheck`), `--codex-model <slug>` (default `gpt-6.3-astra`), `--codex-reasoning <effort>` (default `high`), `--gemini-model <slug>` (default `gemini-4-neon-xhigh`), `--focus "<area>"`, `--max-concurrent <N>` (default `3`), `--timeout 540` (default), `--total-timeout 720`, `--no-semantic-merge`, `--no-prune`, `--no-worktree-check`.
    - The runner automatically reads `REVIEW.md`, `AGENTS.md`, and `CLAUDE.md` from the repository root, collects `-U5` diff context while excluding noisy lockfile/minified blobs from the diff body, and runs free mechanical pre-checks (conflict markers, private key headers, large change count).
 3. **Spot-check findings**:
    - Reviewers consolidate symptoms by root cause without dropping any real `P0`/`P1` blocker; consensus is computed by independent vendor family.

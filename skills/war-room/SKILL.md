@@ -52,7 +52,7 @@ Spawn these 3 workers in parallel. Keep all briefs clear, read-only, and explici
        --repo "<cwd>" \
        --prompt-file /tmp/adversarial-council-warroom-<id>/codex_r1.txt
      ```
-     If `codex-turn` exits with `3` (`busy`), wait ~10s and retry once; if still `busy` or errored, post `CODEX_DEGRADED` with the error to `@coordinator` instead of hanging. Record the returned `thread_id`. Post to `@coordinator` (blind from Opus): the `thread_id` and Codex's verbatim structured findings numbered `C1..C6` + Codex's `simplicity_counterfactual`.
+     If `codex-turn` exits with `3` (`busy: true`, e.g. all concurrency slots occupied or same `thread_id` locked), wait ~10s and retry once; if still `busy` or errored, post `CODEX_DEGRADED` with the error to `@coordinator` instead of hanging. Record the returned `thread_id` (each session gets its own isolated `CODEX_HOME` under `~/.cache/adversarial-council/codex-sessions/`). Post to `@coordinator` (blind from Opus): the `thread_id` and Codex's verbatim structured findings numbered `C1..C6` + Codex's `simplicity_counterfactual`.
    - In Round 2 (and optional Round 3): if `thread_id` is missing, degrade gracefully without calling `codex-turn`; otherwise write `@defender`'s counter-arguments for the disputed items to `codex_r2.txt` (or `codex_r3.txt`), call `council_runner.py codex-turn --repo "<cwd>" --thread-id "<thread_id>" --no-schema --prompt-file ...`, and post Codex's verbatim rebuttal to `@coordinator` using statuses `ACCEPT_REFUTATION`, `ACCEPT_FIX`, or `STILL_DISPUTED`.
 
 3. **`defender`** (`model: "gemini-4-neon-xhigh"`):

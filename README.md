@@ -1,4 +1,4 @@
-# Adversarial Council (`v2.3.4`)
+# Adversarial Council (`v2.4.0`)
 
 Cross-vendor, strictly read-only plan/doc critique, fast git diff review, evidence-first post-implementation audit (`/final-review`), blind 3-model council, and native Antigravity Swarm attack-defense war-room.
 
@@ -27,7 +27,7 @@ git clone https://github.com/dakaribeckerer-art/adversarial-council.git
 bash adversarial-council/install.sh
 ```
 
-> `install.sh` runs unit tests before replacing any existing install, creates a backup tarball in `~/.cache/`, acquires a non-blocking `flock` when available, rolls back automatically on failure, and finishes with `council_runner.py doctor`.
+> `install.sh` runs unit tests before replacing any existing install, creates a backup tarball in `~/.cache/`, acquires an exclusive non-blocking `fcntl.flock` deploy barrier on `~/.cache/adversarial-council/active.lock` via Python (works on macOS and Linux, failing closed with `exit 3` if any review slot is active), rolls back automatically on failure, and finishes with `council_runner.py doctor`.
 
 ---
 
@@ -72,18 +72,18 @@ Install the adversarial-council plugin from https://github.com/dakaribeckerer-ar
 
 ## Key Guarantees
 
-- **Strict read-only & isolated `CODEX_HOME`**: Every reviewer runs strictly read-only, enforced by a bounded pre/post working-tree snapshot invariance guard across `plan-check`, `code-review`, `blind-council`, and `final-review` (`read_only_violation` floors verdict at `do_not_ship`; incomplete snapshot caps `safe_to_ship` at `ship_after_fixes`; opt-out `--no-worktree-check`). Codex runs inside an isolated `~/.cache/adversarial-council/codex-home/` (`0700`) with zero MCP servers, plugins, hooks, notify scripts, or global `AGENTS.md` (preserving only non-secret `model_provider` routing, with `auth.json` symlinked instead of copied). Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, etc.) are filtered out from tracked diffs and snapshots, and outbound diffs, stats, commit logs, repo guidelines, and Stage 2 excerpts undergo best-effort regex secret redaction. Antigravity reviewers run in real `--mode plan` (emergency fallback: `ADVERSARIAL_COUNCIL_AGY_DISABLE_SLASH=1`).
+- **Strict read-only & isolated `CODEX_HOME`**: Every reviewer runs strictly read-only, enforced by a bounded pre/post working-tree snapshot invariance guard across `plan-check`, `code-review`, `blind-council`, and `final-review` (`read_only_violation` floors verdict at `do_not_ship`; incomplete snapshot caps `safe_to_ship` at `ship_after_fixes`; opt-out `--no-worktree-check`). Stateless reviews (`plan-check`, `code-review`, `blind-council`, `final-review` Stage 1 & Stage 2) run Codex inside a dedicated per-invocation `<run_dir>/codex-home-<label>/` (`0700`, `config.toml` `0600`, cleaned up on exit) with zero MCP servers, plugins, apps (`apps = false`), hooks, notify scripts, or global `AGENTS.md` — eliminating concurrent `config.toml` overwrites and Codex SQLite lock contention. Stateful `codex-turn` sessions receive pinned per-session directories under `~/.cache/adversarial-council/codex-sessions/` indexed by `thread_id`. Custom `model_provider` entries with `env_key` resolve credentials from environment or static user shell profiles and omit `auth.json` symlinks (preventing accidental ChatGPT login fallback); standard OAuth logins symlink `auth.json` and reconcile newer same-account rotated credentials back to `~/.codex/auth.json` safely on exit (concurrent OAuth refresh at token expiry remains a residual risk compared to stateless `env_key` auth). Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, etc.) are filtered out from tracked diffs and snapshots, and outbound diffs, stats, commit logs, repo guidelines, Stage 2 excerpts, and Codex outputs/errors undergo secret & opaque-key redaction. Antigravity reviewers run in real `--mode plan` (emergency fallback: `ADVERSARIAL_COUNCIL_AGY_DISABLE_SLASH=1`).
 - **Evidence-first `/final-review` & trust boundary**: Automated checks (`ast.parse`, JSON, `bash -n`, diff-scoped stub/silent-except/debug/empty-test scan, check-only linters/typecheckers, safe local unit tests, redacted log slicing) run **once** before LLM stages start (and after capturing the initial working-tree snapshot). Hard check failures floor the verdict at `do_not_ship`; soft lint/typecheck failures and zero-executed test suites (`0 tests ran` or all tests skipped with `exit 0`) lift `safe_to_ship` to `ship_after_fixes`. Historical `--commit` and dirty `--scope head` skip check/test working-tree verdict floors while still enforcing the read-only worktree invariance guard unless `--no-worktree-check` is passed. Local repo checks execute without an OS container sandbox and are intended for trusted git repositories; pass `--no-checks` on untrusted repositories.
 - **Opus & Gemini quota conservation**: Routine `/plan-check`, `/cross-review`, and `--recheck` passes run on `codex,gemini` (0% Opus quota). `final-review` also skips Opus automatically when hard checks fail (force with `--backends codex,opus,gemini`). Stage 2 routes to non-Opus peers first (`codex <-> gemini-4-neon-medium`, `opus -> codex + gemini`), invoking `claude-opus-5-5-medium` only as fallback or to corroborate a single-peer refutation of a lone `P0`.
 - **Optional no-Opus host profile**: Install with `--no-opus`, write `{"opus_available": false}` to `host_config.json`, or set `ADVERSARIAL_COUNCIL_DISABLE_OPUS=1`. Commands automatically default to `codex,gemini` and `doctor` checks only the 5 required Gemini models.
 - **3-layer anti-loop protection**:
   1. Env guard (`exit 2`): `ADVERSARIAL_COUNCIL_NESTED=1` or `ADVERSARIAL_COUNCIL_DISABLE=1`.
   2. Configurable external harness guard (`exit 2`): set comma-separated env var names in `ADVERSARIAL_COUNCIL_HARNESS_VARS` or `harness_env_vars` in `host_config.json` (override: `--allow-nested-harness`).
-  3. Kernel `flock` on `~/.cache/adversarial-council/active.lock` (`exit 3`, `busy: true`; override: `--no-global-lock`). Never treat `exit 3` as a passing review.
+  3. Bounded multi-session `flock` slot pool (`default: 3`, configurable `1..16` via `--max-concurrent`, `ADVERSARIAL_COUNCIL_MAX_CONCURRENT`, or `host_config.json["max_concurrent"]`) under `~/.cache/adversarial-council/locks/` (`coordinator.lock` + `slot-0..N-1.lock` + atomic `slot-*.meta.json`), paired with a shared `LOCK_SH` deploy barrier on `active.lock` (`install.sh` acquires `LOCK_EX`), single-repo exclusion for `final-review` (by git toplevel), and single-thread exclusion for stateful `codex-turn` (`exit 3`, `busy: true` with `busy_reason` and `holders: [...]`; emergency override: `--no-global-lock`). Never treat `exit 3` as a passing review.
 - **Manual-only rule templates**:
   - `templates/rules.standard.md` (`manual-only`): strictly manual invocation, zero auto-triggering.
   - `templates/rules.no-opus.md` (`manual-only-no-opus`): strictly manual invocation for Gemini + Codex hosts (`opus_available: false`).
-- **Safe `/tmp` lifecycle & `stats`**: Run directories are created `0700` with atomic `summary.json` publication; safe pruning keeps the newest 30 dirs per bucket and deletes owned, non-symlink recognized run dirs > 7 days old (opt-out `--no-prune`).
+- **Safe `/tmp` lifecycle & `stats`**: Run directories are created `0700` with atomic `summary.json` publication; safe pruning is serialized via `locks/prune.lock`, protects all active `run_dir` and `session_home` paths across live slots, keeps the newest 30 dirs per bucket, and deletes owned, non-symlink recognized run dirs and expired `codex-sessions/` > 7 days old (opt-out `--no-prune`).
 
 ## CLI Examples & Environment Variables
 
@@ -115,6 +115,7 @@ python3 ~/.gemini/config/plugins/adversarial-council/scripts/council_runner.py s
 #   ADVERSARIAL_COUNCIL_FINAL_REVIEW_GEMINI_MODEL=gemini-4-carbon-high
 #   ADVERSARIAL_COUNCIL_GEMINI_MODEL=gemini-4-neon-xhigh
 #   ADVERSARIAL_COUNCIL_DISABLE_OPUS=1
+#   ADVERSARIAL_COUNCIL_MAX_CONCURRENT=3
 #   ADVERSARIAL_COUNCIL_HARNESS_VARS=MY_HARNESS_RUN_ID,OTHER_ORCH_ACTIVE
 ```
 

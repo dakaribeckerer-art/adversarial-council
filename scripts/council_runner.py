@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 import datetime as dt
 import difflib
 import fcntl
@@ -113,7 +114,15 @@ DEFAULT_HARNESS_ENV_MARKERS: Tuple[str, ...] = ()
 
 CACHE_ROOT = Path.home() / ".cache" / "adversarial-council"
 LOCK_FILE_PATH = CACHE_ROOT / "active.lock"
+LOCKS_DIR = CACHE_ROOT / "locks"
+COORDINATOR_LOCK_PATH = LOCKS_DIR / "coordinator.lock"
+PRUNE_LOCK_PATH = LOCKS_DIR / "prune.lock"
+AUTH_SYNC_LOCK_PATH = LOCKS_DIR / "auth-sync.lock"
 ISOLATED_CODEX_HOME = CACHE_ROOT / "codex-home"
+CODEX_SESSIONS_DIR = CACHE_ROOT / "codex-sessions"
+DEFAULT_MAX_CONCURRENT = 3
+MAX_CONCURRENT_LIMIT = 16
+COORDINATOR_WAIT_SECONDS = 3.0
 
 FALLBACK_BIN_DIRS: Tuple[Path, ...] = (
     Path.home() / ".local" / "bin",
@@ -199,6 +208,11 @@ RUN_DIR_NAME_RE = re.compile(
 PREP_DIR_NAME_RE = re.compile(
     r"^adversarial-council-final-prep-(\d{8}-\d{6})-[0-9a-f]{8}$"
 )
+SLOT_LOCK_NAME_RE = re.compile(r"^slot-(\d+)\.lock$")
+CODEX_SESSION_DIR_RE = re.compile(r"^session-(\d{8}-\d{6})-[0-9a-f]{8}$")
+CODEX_PRUNING_DIR_RE = re.compile(
+    r"^\.pruning-session-(\d{8}-\d{6})-[0-9a-f]{8}-[0-9a-f]{8}$"
+)
 
 
 def _env_int(name: str, default: int, *, min_val: int = 30) -> int:
@@ -255,6 +269,34 @@ def is_opus_available(config_path: Optional[Path] = None) -> bool:
     if "opus_available" in cfg:
         return bool(cfg["opus_available"])
     return True
+
+
+def resolve_max_concurrent(
+    raw_value: Optional[int] = None,
+    config_path: Optional[Path] = None,
+) -> int:
+    """Resolve concurrency slot pool size (CLI > env > host_config.json > default 3)."""
+    if raw_value is not None:
+        if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+            raise ValueError(f"--max-concurrent must be an integer, got {raw_value!r}")
+        if raw_value < 1 or raw_value > MAX_CONCURRENT_LIMIT:
+            raise ValueError(
+                f"--max-concurrent must be between 1 and {MAX_CONCURRENT_LIMIT}, got {raw_value}"
+            )
+        return raw_value
+    env_raw = (os.environ.get("ADVERSARIAL_COUNCIL_MAX_CONCURRENT") or "").strip()
+    if env_raw:
+        try:
+            val = int(env_raw)
+            if val >= 1:
+                return min(val, MAX_CONCURRENT_LIMIT)
+        except ValueError:
+            pass
+    cfg = load_host_config(config_path)
+    cfg_val = cfg.get("max_concurrent")
+    if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val >= 1:
+        return min(cfg_val, MAX_CONCURRENT_LIMIT)
+    return DEFAULT_MAX_CONCURRENT
 
 
 def resolve_gemini_model(mode: str, raw_model: Optional[str]) -> str:
@@ -382,49 +424,654 @@ def check_guards(allow_nested_harness: bool = False) -> None:
 
 
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
+    """Create/verify a private 0700 directory owned by current uid (rejects symlink target)."""
+    uid = os.getuid()
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        path.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(str(path))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        raise OSError(f"refusing unsafe private directory {path}")
     os.chmod(str(path), 0o700)
 
 
+def _open_safe_lock_fd(lock_path: Path) -> int:
+    """Open or create a regular 0600 lock file owned by current uid with O_NOFOLLOW."""
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise OSError(f"lock file {lock_path} is not a regular file owned by current uid")
+        os.fchmod(fd, 0o600)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _emit_lock_unsafe_and_exit(lock_path: Path, detail: Any) -> None:
+    sys.stdout.write(
+        json.dumps(
+            {
+                "ok": False,
+                "blocked_reason": "lock_unsafe",
+                "error": f"refusing unsafe lock path {lock_path}: {detail}",
+            }
+        )
+        + "\n"
+    )
+    sys.exit(2)
+
+
+def _emit_lock_busy_and_exit(
+    *,
+    busy_reason: str,
+    max_concurrent: int,
+    active_slots: int,
+    holders: List[Dict[str, Any]],
+    error: str,
+    holder: Optional[Dict[str, Any]] = None,
+) -> None:
+    first_holder = holder if holder is not None else (holders[0] if holders else None)
+    sys.stdout.write(
+        json.dumps(
+            {
+                "ok": False,
+                "busy": True,
+                "busy_reason": busy_reason,
+                "max_concurrent": max_concurrent,
+                "active_slots": active_slots,
+                "holder": first_holder,
+                "holders": holders,
+                "error": error,
+            }
+        )
+        + "\n"
+    )
+    sys.exit(3)
+
+
+def _acquire_coordinator_lock(
+    locks_dir: Path,
+    *,
+    timeout_s: float = COORDINATOR_WAIT_SECONDS,
+) -> int:
+    """Acquire short-lived exclusive coordinator mutex (bounded poll, O_NOFOLLOW)."""
+    coord_path = locks_dir / "coordinator.lock"
+    fd = _open_safe_lock_fd(coord_path)
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise
+            time.sleep(0.01)
+
+
+def _slot_meta_path(locks_dir: Path, slot: int) -> Path:
+    return locks_dir / f"slot-{slot}.meta.json"
+
+
+def _write_slot_meta(locks_dir: Path, slot: int, metadata: Dict[str, Any]) -> None:
+    """Atomically write slot metadata sidecar (0600, zero in-place truncation)."""
+    target = _slot_meta_path(locks_dir, slot)
+    tmp_path = locks_dir / f".slot-{slot}.meta.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    payload = json.dumps(_sanitize_surrogates(metadata), ensure_ascii=False).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(str(tmp_path), str(target))
+
+
+def _read_slot_meta(locks_dir: Path, slot: int) -> Optional[Dict[str, Any]]:
+    meta_path = _slot_meta_path(locks_dir, slot)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(meta_path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 65536:
+            return None
+        raw = os.read(fd, 65536).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _scan_active_slots_under_coordinator(
+    locks_dir: Path,
+) -> Tuple[List[Dict[str, Any]], Set[int], bool]:
+    """Scan all slot-*.lock files while holding coordinator.lock."""
+    active_runs: List[Dict[str, Any]] = []
+    locked_slots: Set[int] = set()
+    had_unreadable_meta = False
+    slot_entries: List[Tuple[int, Path]] = []
+    try:
+        entries = list(locks_dir.iterdir())
+    except OSError:
+        return [], set(), False
+    for entry in entries:
+        m = SLOT_LOCK_NAME_RE.match(entry.name)
+        if m:
+            slot_entries.append((int(m.group(1)), entry))
+    slot_entries.sort(key=lambda it: it[0])
+
+    for slot_idx, slot_path in slot_entries:
+        fd = _open_safe_lock_fd(slot_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            locked_slots.add(slot_idx)
+            meta = _read_slot_meta(locks_dir, slot_idx)
+            if meta is None:
+                had_unreadable_meta = True
+                active_runs.append(
+                    {
+                        "slot": slot_idx,
+                        "pid": None,
+                        "mode": "unknown",
+                        "repo": None,
+                        "run_dir": None,
+                        "started_at": None,
+                    }
+                )
+            else:
+                entry_meta = dict(meta)
+                entry_meta["slot"] = slot_idx
+                active_runs.append(entry_meta)
+            continue
+
+        # Slot is unheld: clean stale metadata sidecar while holding slot_fd + coordinator.lock.
+        try:
+            stale_meta = _slot_meta_path(locks_dir, slot_idx)
+            if stale_meta.exists() and not stale_meta.is_symlink():
+                stale_meta.unlink()
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    return active_runs, locked_slots, had_unreadable_meta
+
+
+def _resolve_repo_lock_key(repo_dir: Path) -> str:
+    """Resolve canonical git toplevel for repo-scoped locking, falling back to resolved path."""
+    resolved = repo_dir.expanduser().resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return str(Path(proc.stdout.strip()).resolve())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return str(resolved)
+
+
+def _thread_pointer_path(codex_sessions_dir: Path, thread_id: str) -> Path:
+    digest = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()[:32]
+    return codex_sessions_dir / "threads" / f"{digest}.json"
+
+
+def _validate_session_home_dir(candidate: Path, codex_sessions_dir: Path) -> Optional[Path]:
+    """Validate that a thread pointer's home_dir is a safe owned directory under codex_sessions_dir."""
+    uid = os.getuid()
+    try:
+        base_res = codex_sessions_dir.resolve()
+        st = os.lstat(str(candidate))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            return None
+        cand_res = candidate.resolve()
+        if cand_res.parent != base_res or not CODEX_SESSION_DIR_RE.match(cand_res.name):
+            return None
+        return cand_res
+    except OSError:
+        return None
+
+
+def _lookup_codex_thread_session(
+    thread_id: str,
+    codex_sessions_dir: Path = CODEX_SESSIONS_DIR,
+) -> Optional[Path]:
+    """Look up validated per-session CODEX_HOME for an existing codex-turn thread_id."""
+    if not thread_id:
+        return None
+    ptr = _thread_pointer_path(codex_sessions_dir, thread_id)
+    data = _safe_read_json_file(ptr, max_bytes=16384)
+    if not data or data.get("thread_id") != thread_id:
+        return None
+    home_raw = data.get("home_dir")
+    if not isinstance(home_raw, str) or not home_raw.strip():
+        return None
+    return _validate_session_home_dir(Path(home_raw), codex_sessions_dir)
+
+
+def _record_codex_thread_session(
+    thread_id: str,
+    session_home: Path,
+    codex_sessions_dir: Path = CODEX_SESSIONS_DIR,
+) -> Path:
+    """Atomically write thread_id -> session_home pointer (0600)."""
+    _ensure_private_dir(codex_sessions_dir)
+    threads_dir = codex_sessions_dir / "threads"
+    _ensure_private_dir(threads_dir)
+    ptr = _thread_pointer_path(codex_sessions_dir, thread_id)
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    existing = _safe_read_json_file(ptr, max_bytes=16384) or {}
+    payload = {
+        "thread_id": thread_id,
+        "home_dir": str(session_home.resolve()),
+        "created_at": existing.get("created_at") or now_iso,
+        "last_used_at": now_iso,
+    }
+    tmp_path = threads_dir / f".{ptr.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    raw = json.dumps(_sanitize_surrogates(payload), indent=2, ensure_ascii=False).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(str(tmp_path), str(ptr))
+    return ptr
+
+
+@dataclass
+class LockLease:
+    slot: int
+    slot_path: Path
+    slot_fd: int
+    barrier_fd: int
+    locks_dir: Path
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    resolved_session_home: Optional[Path] = None
+    uses_legacy_codex_home: bool = False
+
+
+_ACTIVE_LOCK_LEASE: Optional[LockLease] = None
+
+
+def update_active_lease_metadata(**updates: Any) -> None:
+    """Atomically update diagnostic metadata for the current process's active slot lease."""
+    lease = _ACTIVE_LOCK_LEASE
+    if lease is None:
+        return
+    lease.metadata.update(updates)
+    try:
+        _write_slot_meta(lease.locks_dir, lease.slot, lease.metadata)
+    except OSError:
+        pass
+
+
+def acquire_run_lease(
+    mode: str,
+    *,
+    repo: Optional[str] = None,
+    max_concurrent: Optional[int] = None,
+    thread_id: str = "",
+    locks_dir: Optional[Path] = None,
+    barrier_path: Optional[Path] = None,
+    codex_sessions_dir: Optional[Path] = None,
+) -> LockLease:
+    """Acquire shared deploy barrier + bounded concurrency slot under coordinator.lock.
+
+    Exits with code 3 on contention (busy), code 2 on unsafe lock path (symlink/owner).
+    """
+    eff_max = resolve_max_concurrent(max_concurrent)
+    eff_barrier = LOCK_FILE_PATH if barrier_path is None else barrier_path
+    eff_locks_dir = LOCKS_DIR if locks_dir is None else locks_dir
+    eff_sessions_dir = CODEX_SESSIONS_DIR if codex_sessions_dir is None else codex_sessions_dir
+
+    try:
+        _ensure_private_dir(eff_barrier.parent)
+        _ensure_private_dir(eff_locks_dir)
+    except OSError as exc:
+        _emit_lock_unsafe_and_exit(eff_locks_dir, exc)
+
+    # 1. Shared deploy barrier on active.lock (install.sh / deploy_remote.sh take LOCK_EX).
+    try:
+        barrier_fd = _open_safe_lock_fd(eff_barrier)
+    except OSError as exc:
+        _emit_lock_unsafe_and_exit(eff_barrier, exc)
+
+    try:
+        fcntl.flock(barrier_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(barrier_fd)
+        _emit_lock_busy_and_exit(
+            busy_reason="deploy_in_progress",
+            max_concurrent=eff_max,
+            active_slots=0,
+            holders=[],
+            error=(
+                f"plugin install/deploy holds exclusive lock on {eff_barrier}; "
+                "refusing concurrent run during live swap"
+            ),
+        )
+
+    # 2. Short-lived coordinator.lock serializes slot inspection, scoped checks, and allocation.
+    coord_fd: Optional[int] = None
+    slot_fd: Optional[int] = None
+    try:
+        try:
+            coord_fd = _acquire_coordinator_lock(eff_locks_dir)
+        except BlockingIOError:
+            os.close(barrier_fd)
+            _emit_lock_busy_and_exit(
+                busy_reason="coordinator_busy",
+                max_concurrent=eff_max,
+                active_slots=0,
+                holders=[],
+                error="timed out waiting for adversarial-council lock coordinator",
+            )
+        except OSError as exc:
+            os.close(barrier_fd)
+            _emit_lock_unsafe_and_exit(eff_locks_dir / "coordinator.lock", exc)
+
+        try:
+            active_runs, locked_slots, _ = _scan_active_slots_under_coordinator(eff_locks_dir)
+        except OSError as exc:
+            os.close(coord_fd)
+            coord_fd = None
+            os.close(barrier_fd)
+            _emit_lock_unsafe_and_exit(eff_locks_dir, exc)
+
+        repo_resolved: Optional[str] = None
+        repo_key: Optional[str] = None
+        if repo:
+            rp = Path(repo).expanduser().resolve()
+            repo_resolved = str(rp)
+            if mode == "final-review":
+                repo_key = _resolve_repo_lock_key(rp)
+
+        # Scoped exclusion 1: single final-review per git repository (prevents test/worktree collisions).
+        if mode == "final-review" and repo_key:
+            for holder in active_runs:
+                if holder.get("mode") == "final-review" and holder.get("repo_key") == repo_key:
+                    os.close(coord_fd)
+                    coord_fd = None
+                    os.close(barrier_fd)
+                    _emit_lock_busy_and_exit(
+                        busy_reason="repo_final_review_active",
+                        max_concurrent=eff_max,
+                        active_slots=len(active_runs),
+                        holders=active_runs,
+                        holder=holder,
+                        error=(
+                            f"another final-review is already active on repository {repo_key}; "
+                            "wait for it to finish or pass --no-global-lock to override"
+                        ),
+                    )
+
+        # Scoped exclusion 2: single codex-turn per thread_id, plus serialized legacy home resumes.
+        resolved_session_home: Optional[Path] = None
+        uses_legacy_home = False
+        if mode == "codex-turn" and thread_id:
+            for holder in active_runs:
+                if holder.get("thread_id") == thread_id:
+                    os.close(coord_fd)
+                    coord_fd = None
+                    os.close(barrier_fd)
+                    _emit_lock_busy_and_exit(
+                        busy_reason="thread_locked",
+                        max_concurrent=eff_max,
+                        active_slots=len(active_runs),
+                        holders=active_runs,
+                        holder=holder,
+                        error=(
+                            f"another codex-turn is already active on thread {thread_id}; "
+                            "wait for it to finish"
+                        ),
+                    )
+            resolved_session_home = _lookup_codex_thread_session(thread_id, eff_sessions_dir)
+            if resolved_session_home is None:
+                uses_legacy_home = True
+                for holder in active_runs:
+                    if holder.get("uses_legacy_codex_home"):
+                        os.close(coord_fd)
+                        coord_fd = None
+                        os.close(barrier_fd)
+                        _emit_lock_busy_and_exit(
+                            busy_reason="legacy_codex_home_busy",
+                            max_concurrent=eff_max,
+                            active_slots=len(active_runs),
+                            holders=active_runs,
+                            holder=holder,
+                            error=(
+                                "another legacy codex-turn resume is currently using the shared "
+                                "legacy CODEX_HOME; wait for it to finish"
+                            ),
+                        )
+
+        # Allocate first free slot in [0, eff_max).
+        chosen_slot: Optional[int] = None
+        chosen_path: Optional[Path] = None
+        for idx in range(eff_max):
+            if idx in locked_slots:
+                continue
+            cand_path = eff_locks_dir / f"slot-{idx}.lock"
+            try:
+                cand_fd = _open_safe_lock_fd(cand_path)
+            except OSError as exc:
+                os.close(coord_fd)
+                coord_fd = None
+                os.close(barrier_fd)
+                _emit_lock_unsafe_and_exit(cand_path, exc)
+            try:
+                fcntl.flock(cand_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(cand_fd)
+                continue
+            chosen_slot = idx
+            chosen_path = cand_path
+            slot_fd = cand_fd
+            break
+
+        if chosen_slot is None or chosen_path is None or slot_fd is None:
+            os.close(coord_fd)
+            coord_fd = None
+            os.close(barrier_fd)
+            _emit_lock_busy_and_exit(
+                busy_reason="slots_exhausted",
+                max_concurrent=eff_max,
+                active_slots=len(active_runs),
+                holders=active_runs,
+                error=(
+                    f"all {eff_max} adversarial-council concurrency slots are busy; "
+                    "wait for an active run to finish, increase --max-concurrent / "
+                    "ADVERSARIAL_COUNCIL_MAX_CONCURRENT, or pass --no-global-lock"
+                ),
+            )
+
+        metadata: Dict[str, Any] = {
+            "slot": chosen_slot,
+            "pid": os.getpid(),
+            "mode": mode,
+            "repo": repo_resolved,
+            "repo_key": repo_key,
+            "run_dir": None,
+            "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "thread_id": thread_id or None,
+            "session_home": str(resolved_session_home) if resolved_session_home else None,
+            "uses_legacy_codex_home": uses_legacy_home,
+        }
+        try:
+            _write_slot_meta(eff_locks_dir, chosen_slot, metadata)
+        except OSError as exc:
+            os.close(slot_fd)
+            slot_fd = None
+            os.close(coord_fd)
+            coord_fd = None
+            os.close(barrier_fd)
+            _emit_lock_unsafe_and_exit(_slot_meta_path(eff_locks_dir, chosen_slot), exc)
+
+        return LockLease(
+            slot=chosen_slot,
+            slot_path=chosen_path,
+            slot_fd=slot_fd,
+            barrier_fd=barrier_fd,
+            locks_dir=eff_locks_dir,
+            metadata=metadata,
+            resolved_session_home=resolved_session_home,
+            uses_legacy_codex_home=uses_legacy_home,
+        )
+    finally:
+        if coord_fd is not None:
+            try:
+                fcntl.flock(coord_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(coord_fd)
+
+
+def release_run_lease(lease: Optional[LockLease]) -> None:
+    """Release slot metadata, slot lock, and shared deploy barrier cleanly."""
+    if lease is None:
+        return
+    try:
+        meta_path = _slot_meta_path(lease.locks_dir, lease.slot)
+        if meta_path.exists() and not meta_path.is_symlink():
+            meta_path.unlink()
+    except OSError:
+        pass
+    try:
+        fcntl.flock(lease.slot_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lease.slot_fd)
+    try:
+        fcntl.flock(lease.barrier_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lease.barrier_fd)
+
+
+def probe_lock_pool(
+    *,
+    max_concurrent: Optional[int] = None,
+    locks_dir: Optional[Path] = None,
+    barrier_path: Optional[Path] = None,
+    check_barrier: bool = True,
+) -> Dict[str, Any]:
+    """Inspect active concurrency slots and deploy barrier without racing acquirers."""
+    eff_max = resolve_max_concurrent(max_concurrent)
+    eff_locks_dir = LOCKS_DIR if locks_dir is None else locks_dir
+    eff_barrier = LOCK_FILE_PATH if barrier_path is None else barrier_path
+
+    deploy_lock_busy = False
+    if check_barrier and eff_barrier.exists():
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            bfd = os.open(str(eff_barrier), flags)
+        except OSError:
+            bfd = -1
+        if bfd >= 0:
+            try:
+                fcntl.flock(bfd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(bfd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                deploy_lock_busy = True
+            finally:
+                os.close(bfd)
+
+    active_runs: List[Dict[str, Any]] = []
+    locked_slots: Set[int] = set()
+    had_unreadable_meta = False
+    if eff_locks_dir.exists() and not eff_locks_dir.is_symlink() and eff_locks_dir.is_dir():
+        coord_fd: Optional[int] = None
+        try:
+            coord_fd = _acquire_coordinator_lock(eff_locks_dir, timeout_s=1.0)
+            active_runs, locked_slots, had_unreadable_meta = _scan_active_slots_under_coordinator(
+                eff_locks_dir
+            )
+        except (BlockingIOError, OSError):
+            had_unreadable_meta = True
+        finally:
+            if coord_fd is not None:
+                try:
+                    fcntl.flock(coord_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(coord_fd)
+
+    eligible_busy = sum(1 for k in locked_slots if 0 <= k < eff_max)
+    lock_busy = bool(deploy_lock_busy or eligible_busy >= eff_max)
+    return {
+        "max_concurrent": eff_max,
+        "active_slots": len(active_runs),
+        "eligible_active_slots": eligible_busy,
+        "active_runs": active_runs,
+        "deploy_lock_busy": deploy_lock_busy,
+        "lock_busy": lock_busy,
+        "had_unreadable_meta": had_unreadable_meta,
+    }
+
+
 def acquire_run_lock(mode: str, lock_path: Path = LOCK_FILE_PATH) -> int:
-    """Acquire non-blocking flock on a private per-user lock file.
+    """Legacy single-file exclusive flock helper (retained for compatibility/tests).
 
     Returns open fd on success. Exits with code 3 on contention, code 2 on
     unsafe lock file (symlink, wrong type, or wrong owner).
     """
-    _ensure_private_dir(lock_path.parent)
+    try:
+        _ensure_private_dir(lock_path.parent)
+    except OSError as exc:
+        _emit_lock_unsafe_and_exit(lock_path, exc)
     flags = os.O_RDWR | os.O_CREAT
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
         fd = os.open(str(lock_path), flags, 0o600)
     except OSError as exc:
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "ok": False,
-                    "blocked_reason": "lock_unsafe",
-                    "error": f"refusing unsafe lock file {lock_path}: {exc}",
-                }
-            )
-            + "\n"
-        )
-        sys.exit(2)
+        _emit_lock_unsafe_and_exit(lock_path, exc)
 
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
         os.close(fd)
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "ok": False,
-                    "blocked_reason": "lock_unsafe",
-                    "error": f"lock file {lock_path} is not a regular file owned by current uid",
-                }
-            )
-            + "\n"
+        _emit_lock_unsafe_and_exit(
+            lock_path, "not a regular file owned by current uid"
         )
-        sys.exit(2)
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -571,14 +1218,230 @@ def extract_user_codex_provider(user_config_path: Path) -> Tuple[Optional[str], 
     return provider_name, safe_kv
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PROFILE_FILES: Tuple[str, ...] = (".bashrc", ".profile", ".bash_profile", ".zshrc", ".zprofile")
+_ENV_SQ_RE = re.compile(r"^'([^']*)'\s*(?:;\s*)?(?:#.*)?$")
+_ENV_DQ_RE = re.compile(r'^"((?:\\.|[^"\\$`])*)"\s*(?:;\s*)?(?:#.*)?$')
+
+
+def _parse_static_env_value(raw: str) -> Optional[str]:
+    """Parse a static shell assignment RHS; return None on dynamic/unsafe syntax."""
+    s = raw.strip()
+    if not s or s.startswith("#") or s == ";":
+        return ""
+    m = _ENV_SQ_RE.match(s)
+    if m:
+        return m.group(1).strip()
+    m = _ENV_DQ_RE.match(s)
+    if m:
+        return re.sub(r'\\(["\\$`])', r"\1", m.group(1)).strip()
+    val = re.split(r"\s+#", s, maxsplit=1)[0].strip()
+    val = val[:-1].strip() if val.endswith(";") else val
+    return None if any(c.isspace() or c in '$`;|&()<>\'"\\' for c in val) else val
+
+
+def _extract_provider_env_key(provider_kv: Dict[str, str]) -> Tuple[str, bool]:
+    """Return (unquoted_env_key, is_valid) from extracted provider TOML values."""
+    raw = provider_kv.get("env_key", "")
+    if not raw:
+        return "", False
+    clean = _unquote_toml_str(raw).strip()
+    return clean, bool(clean and _ENV_KEY_RE.fullmatch(clean))
+
+
+def resolve_provider_env_value(env_key: str, *, home_dir: Optional[Path] = None) -> str:
+    """Resolve provider env_key from os.environ or static assignments in user shell profiles."""
+    if not env_key or not _ENV_KEY_RE.fullmatch(env_key):
+        return ""
+    if env_key in os.environ:
+        return os.environ.get(env_key, "").strip()
+    line_re = re.compile(rf"^\s*(?:export\s+)?{re.escape(env_key)}\s*=\s*(.*)$")
+    uid = os.getuid()
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    home = Path.home() if home_dir is None else home_dir
+    for name in _PROFILE_FILES:
+        fd: Optional[int] = None
+        try:
+            fd = os.open(str(home / name), flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > 131072:
+                continue
+            text = os.read(fd, 131072).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        finally:
+            if fd is not None:
+                os.close(fd)
+        val = ""
+        for line in text.splitlines():
+            m = line_re.match(line)
+            parsed = _parse_static_env_value(m.group(1)) if m else None
+            if parsed is not None:
+                val = parsed
+        if val:
+            return val
+    return ""
+
+
+def _atomic_write_private_text(path: Path, text: str, mode: int = 0o600) -> None:
+    """Atomically write a private non-symlink file in path.parent."""
+    if path.is_symlink():
+        raise OSError(f"refusing symlink target {path}")
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(str(tmp_path), str(path))
+
+
+def _parse_iso_ts(raw: Any) -> Optional[float]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        s = raw.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_auth_account_id(data: Dict[str, Any]) -> Optional[str]:
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict):
+        acc = tokens.get("account_id")
+        if isinstance(acc, str) and acc.strip():
+            return acc.strip()
+    acc_top = data.get("account_id")
+    if isinstance(acc_top, str) and acc_top.strip():
+        return acc_top.strip()
+    return None
+
+
+def _reconcile_rotated_auth(
+    iso_home: Path,
+    user_codex_dir: Optional[Path] = None,
+    *,
+    sync_lock_path: Optional[Path] = None,
+    relink_after_sync: bool = False,
+) -> bool:
+    """If Codex atomically replaced iso_home/auth.json symlink with a rotated OAuth file,
+    safely sync newer same-account credentials back to user_codex_dir/auth.json (same-FS replace).
+    """
+    dst_auth = iso_home / "auth.json"
+    uid = os.getuid()
+    try:
+        st = os.lstat(str(dst_auth))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+        return False
+    if st.st_size <= 0 or st.st_size > 262144:
+        return False
+
+    try:
+        new_bytes = dst_auth.read_bytes()
+        new_data = json.loads(new_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(new_data, dict) or not isinstance(new_data.get("tokens"), dict):
+        return False
+    new_ts = _parse_iso_ts(new_data.get("last_refresh"))
+    if new_ts is None:
+        return False
+
+    u_dir = user_codex_dir if user_codex_dir is not None else (Path.home() / ".codex")
+    src_auth = u_dir / "auth.json"
+    if not u_dir.is_dir() or u_dir.is_symlink():
+        return False
+
+    eff_sync_lock = AUTH_SYNC_LOCK_PATH if sync_lock_path is None else sync_lock_path
+    lock_fd: Optional[int] = None
+    try:
+        _ensure_private_dir(eff_sync_lock.parent)
+        lock_fd = _open_safe_lock_fd(eff_sync_lock)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        try:
+            src_st = os.lstat(str(src_auth))
+            if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode) or src_st.st_uid != uid:
+                return False
+            old_data = json.loads(src_auth.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            old_data = None
+        except (OSError, json.JSONDecodeError):
+            return False
+
+        if isinstance(old_data, dict):
+            old_acc = _extract_auth_account_id(old_data)
+            new_acc = _extract_auth_account_id(new_data)
+            if old_acc and new_acc and old_acc != new_acc:
+                return False
+            old_ts = _parse_iso_ts(old_data.get("last_refresh"))
+            if old_ts is not None and new_ts <= old_ts:
+                return False
+
+        # Stage temp file inside user_codex_dir (same filesystem -> prevents EXDEV).
+        tmp_path = u_dir / f".auth.json.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        wfd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            os.write(wfd, new_bytes)
+            os.fsync(wfd)
+        except Exception:
+            os.close(wfd)
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            return False
+        os.close(wfd)
+        os.replace(str(tmp_path), str(src_auth))
+
+        if relink_after_sync:
+            try:
+                dst_auth.unlink()
+                os.symlink(str(src_auth), str(dst_auth))
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+
 def prepare_isolated_codex_home(
     codex_model: str,
     reasoning_effort: str = DEFAULT_CODEX_REASONING,
-    home_dir: Path = ISOLATED_CODEX_HOME,
+    home_dir: Optional[Path] = None,
     user_codex_dir: Optional[Path] = None,
+    provider_env_out: Optional[Dict[str, str]] = None,
 ) -> Path:
     """Create/refresh an isolated reviewer CODEX_HOME with zero MCP, hooks, notify, or AGENTS.md."""
-    _ensure_private_dir(home_dir)
+    target_home = ISOLATED_CODEX_HOME if home_dir is None else home_dir
+    _ensure_private_dir(target_home)
     u_dir = user_codex_dir if user_codex_dir is not None else (Path.home() / ".codex")
     provider_name, provider_kv = extract_user_codex_provider(u_dir / "config.toml")
 
@@ -601,6 +1464,7 @@ def prepare_isolated_codex_home(
         [
             "",
             "[features]",
+            "apps = false",
             "hooks = false",
             "plugin_hooks = false",
             "",
@@ -610,25 +1474,40 @@ def prepare_isolated_codex_home(
         ]
     )
 
-    cfg_path = home_dir / "config.toml"
-    cfg_path.write_text("\n".join(lines), encoding="utf-8")
-    os.chmod(str(cfg_path), 0o600)
+    cfg_path = target_home / "config.toml"
+    _atomic_write_private_text(cfg_path, "\n".join(lines), mode=0o600)
 
     # Empty AGENTS.md prevents global autonomous-memory instructions from loading.
-    (home_dir / "AGENTS.md").write_text("", encoding="utf-8")
+    _atomic_write_private_text(target_home / "AGENTS.md", "", mode=0o600)
 
-    # Symlink auth.json so secrets are never copied.
+    # Custom model_provider with env_key must never fall back to ChatGPT auth.json.
     src_auth = u_dir / "auth.json"
-    dst_auth = home_dir / "auth.json"
-    if src_auth.is_file():
+    dst_auth = target_home / "auth.json"
+    env_key, env_key_valid = _extract_provider_env_key(provider_kv)
+    raw_env_key_present = bool(provider_kv.get("env_key", "").strip())
+    resolved_val = resolve_provider_env_value(env_key) if env_key_valid else ""
+    if provider_name and raw_env_key_present:
+        if dst_auth.is_symlink():
+            dst_auth.unlink()
+        elif dst_auth.exists():
+            raise OSError("unexpected local auth.json in isolated Codex home (left untouched)")
+        if not env_key_valid:
+            raise OSError(f"invalid env_key configured for provider {provider_name!r}")
+        if not resolved_val:
+            raise OSError(
+                f"provider {provider_name!r} requires {env_key} in the runner environment or user shell profile"
+            )
+    elif src_auth.is_file():
         if dst_auth.is_symlink():
             if os.readlink(str(dst_auth)) != str(src_auth):
                 dst_auth.unlink()
                 os.symlink(str(src_auth), str(dst_auth))
         elif not dst_auth.exists():
             os.symlink(str(src_auth), str(dst_auth))
+    if provider_env_out is not None and env_key_valid and resolved_val:
+        provider_env_out[env_key] = resolved_val
 
-    return home_dir
+    return target_home
 
 
 def run_subprocess_pg(
@@ -649,6 +1528,7 @@ def run_subprocess_pg(
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
+        close_fds=True,
         start_new_session=True,
     )
     pgid = proc.pid
@@ -742,90 +1622,366 @@ def _parse_run_dir_ts(ts_str: str) -> float:
     return parsed.timestamp()
 
 
-def prune_old_runs(
-    active_run_dir: Optional[Path] = None,
+def _prune_old_codex_sessions(
+    codex_sessions_dir: Path,
     *,
-    base_dir: Path = Path("/tmp"),
-    max_age_days: int = PRUNE_MAX_AGE_DAYS,
-    keep_newest: int = PRUNE_KEEP_NEWEST,
-) -> Dict[str, int]:
-    """Safely prune old recognized adversarial-council run directories."""
-    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
-        return {"deleted": 0, "skipped_unsafe_platform": 1, "errors": 0}
-
+    max_age_days: int,
+    locks_dir: Optional[Path] = None,
+    protected_session_homes: Optional[Set[Path]] = None,
+) -> Tuple[int, int]:
+    """Safely prune expired per-session CODEX_HOME dirs using atomic tombstoning under coordinator.lock."""
     uid = os.getuid()
     now_ts = time.time()
     cutoff_ts = now_ts - max(0, max_age_days) * 86400
-    orphan_cutoff_ts = now_ts - 86400
-    active_resolved = active_run_dir.resolve() if active_run_dir is not None else None
+    deleted = 0
+    errors = 0
 
-    buckets: Dict[str, List[Tuple[float, Path, float]]] = {
-        "review": [],
-        "codex-turn": [],
-        "final-prep": [],
-    }
     try:
-        entries = list(base_dir.iterdir())
+        root_st = os.lstat(str(codex_sessions_dir))
     except OSError:
-        return {"deleted": 0, "skipped_unsafe_platform": 0, "errors": 1}
+        return 0, 0
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != uid:
+        return 0, 0
 
+    threads_dir = codex_sessions_dir / "threads"
+    # Build mapping: resolved session_home -> list of (ptr_path, thread_id, last_used_ts)
+    ptrs_by_home: Dict[Path, List[Tuple[Path, str, Optional[float]]]] = {}
+    orphan_ptrs: List[Path] = []
+    if threads_dir.is_dir() and not threads_dir.is_symlink():
+        try:
+            ptr_entries = list(threads_dir.iterdir())
+        except OSError:
+            ptr_entries = []
+        for p in ptr_entries:
+            if p.suffix != ".json" or p.name.startswith("."):
+                continue
+            data = _safe_read_json_file(p, max_bytes=16384)
+            if not data:
+                continue
+            home_raw = data.get("home_dir")
+            tid = str(data.get("thread_id") or "")
+            last_ts = _parse_iso_ts(data.get("last_used_at")) or _parse_iso_ts(data.get("created_at"))
+            if isinstance(home_raw, str) and home_raw.strip():
+                validated = _validate_session_home_dir(Path(home_raw), codex_sessions_dir)
+                if validated is not None:
+                    ptrs_by_home.setdefault(validated, []).append((p, tid, last_ts))
+                    continue
+            if last_ts is not None and last_ts < cutoff_ts:
+                orphan_ptrs.append(p)
+
+    try:
+        entries = list(codex_sessions_dir.iterdir())
+    except OSError:
+        return 0, 1
+
+    # 1. Clean up any leftover .pruning-session-* tombstones from interrupted prunes.
     for entry in entries:
-        m = RUN_DIR_NAME_RE.match(entry.name)
-        pm = PREP_DIR_NAME_RE.match(entry.name) if not m else None
-        if not m and not pm:
+        if not CODEX_PRUNING_DIR_RE.match(entry.name):
+            continue
+        try:
+            st = os.lstat(str(entry))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                continue
+            shutil.rmtree(str(entry))
+            deleted += 1
+        except OSError:
+            errors += 1
+
+    # 2. Identify candidate expired session-* dirs, then atomically tombstone under coordinator.lock.
+    for entry in entries:
+        m = CODEX_SESSION_DIR_RE.match(entry.name)
+        if not m:
             continue
         try:
             st = os.lstat(str(entry))
         except OSError:
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
             continue
-        if st.st_uid != uid:
-            continue
-        if active_resolved is not None:
-            try:
-                if entry.resolve() == active_resolved:
-                    continue
-            except OSError:
-                continue
-        if pm:
-            bucket = "final-prep"
-            ts_str = pm.group(1)
-        else:
-            assert m is not None
-            mode = m.group(1)
-            bucket = "codex-turn" if mode == "codex-turn" else "review"
-            ts_str = m.group(2)
         try:
-            ts_val = _parse_run_dir_ts(ts_str)
+            entry_res = entry.resolve()
+        except OSError:
+            continue
+        if protected_session_homes and entry_res in protected_session_homes:
+            continue
+        ptr_records = ptrs_by_home.get(entry_res, [])
+        try:
+            ts_val = _parse_run_dir_ts(m.group(1))
         except ValueError:
             ts_val = st.st_mtime
-        buckets[bucket].append((ts_val, entry, st.st_mtime))
+        newest_used = max([ts_val, st.st_mtime] + [t for _, _, t in ptr_records if t is not None])
+        if newest_used >= cutoff_ts:
+            continue
 
-    deleted = 0
-    errors = 0
-    for bucket_name, bucket_items in buckets.items():
-        bucket_items.sort(key=lambda it: it[0], reverse=True)
-        for ts_val, entry, mtime in bucket_items[max(0, keep_newest) :]:
-            if ts_val >= cutoff_ts:
-                continue
-            if bucket_name != "final-prep":
-                has_marker = (entry / "summary.json").exists() or (entry / "codex_turn.json").exists()
-                if not has_marker and mtime >= orphan_cutoff_ts:
+        # Atomic re-verify + tombstone inside short-lived coordinator.lock.
+        tombstone: Optional[Path] = None
+        coord_fd: Optional[int] = None
+        try:
+            if locks_dir is not None and locks_dir.is_dir() and not locks_dir.is_symlink():
+                coord_fd = _acquire_coordinator_lock(locks_dir, timeout_s=1.0)
+                live_runs, _, unreadable = _scan_active_slots_under_coordinator(locks_dir)
+                if unreadable:
                     continue
-            try:
-                st_now = os.lstat(str(entry))
-            except OSError:
+                active_homes: Set[Path] = set(protected_session_homes or set())
+                active_tids: Set[str] = set()
+                for r in live_runs:
+                    sh = r.get("session_home")
+                    if isinstance(sh, str) and sh:
+                        try:
+                            active_homes.add(Path(sh).resolve())
+                        except OSError:
+                            pass
+                    if isinstance(r.get("thread_id"), str) and r["thread_id"]:
+                        active_tids.add(r["thread_id"])
+                if entry_res in active_homes:
+                    continue
+                if any(tid and tid in active_tids for _, tid, _ in ptr_records):
+                    continue
+
+            # Re-read pointers under coordinator lock to confirm still expired.
+            still_expired = True
+            for ptr_path, _, _ in ptr_records:
+                fresh = _safe_read_json_file(ptr_path, max_bytes=16384)
+                if fresh:
+                    fresh_ts = _parse_iso_ts(fresh.get("last_used_at"))
+                    if fresh_ts is not None and fresh_ts >= cutoff_ts:
+                        still_expired = False
+                        break
+            if not still_expired:
                 continue
+
+            st_now = os.lstat(str(entry))
             if stat.S_ISLNK(st_now.st_mode) or not stat.S_ISDIR(st_now.st_mode) or st_now.st_uid != uid:
                 continue
+
+            for ptr_path, _, _ in ptr_records:
+                try:
+                    if not ptr_path.is_symlink():
+                        ptr_path.unlink()
+                except OSError:
+                    pass
+            cand_tomb = codex_sessions_dir / f".pruning-{entry.name}-{uuid.uuid4().hex[:8]}"
+            os.rename(str(entry), str(cand_tomb))
+            tombstone = cand_tomb
+        except (BlockingIOError, OSError):
+            errors += 1
+        finally:
+            if coord_fd is not None:
+                try:
+                    fcntl.flock(coord_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(coord_fd)
+
+        if tombstone is not None:
             try:
-                shutil.rmtree(str(entry))
+                shutil.rmtree(str(tombstone))
                 deleted += 1
             except OSError:
                 errors += 1
 
-    return {"deleted": deleted, "skipped_unsafe_platform": 0, "errors": errors}
+    # 3. Clean expired orphan thread pointers under coordinator.lock.
+    if orphan_ptrs:
+        coord_fd = None
+        try:
+            if locks_dir is not None and locks_dir.is_dir() and not locks_dir.is_symlink():
+                coord_fd = _acquire_coordinator_lock(locks_dir, timeout_s=1.0)
+            for p in orphan_ptrs:
+                try:
+                    if p.exists() and not p.is_symlink():
+                        data = _safe_read_json_file(p, max_bytes=16384)
+                        home_raw = (data or {}).get("home_dir")
+                        if not isinstance(home_raw, str) or _validate_session_home_dir(Path(home_raw), codex_sessions_dir) is None:
+                            p.unlink()
+                except OSError:
+                    pass
+        except (BlockingIOError, OSError):
+            pass
+        finally:
+            if coord_fd is not None:
+                try:
+                    fcntl.flock(coord_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(coord_fd)
+
+    return deleted, errors
+
+
+def prune_old_runs(
+    active_run_dir: Optional[Path] = None,
+    *,
+    active_run_dirs: Optional[Sequence[Path]] = None,
+    base_dir: Path = Path("/tmp"),
+    max_age_days: int = PRUNE_MAX_AGE_DAYS,
+    keep_newest: int = PRUNE_KEEP_NEWEST,
+    locks_dir: Optional[Path] = None,
+    codex_sessions_dir: Optional[Path] = None,
+) -> Dict[str, int]:
+    """Safely prune old recognized adversarial-council run dirs and expired codex sessions."""
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        return {"deleted": 0, "skipped_unsafe_platform": 1, "errors": 0}
+
+    is_default_base = base_dir == Path("/tmp")
+    eff_locks_dir = locks_dir if locks_dir is not None else (LOCKS_DIR if is_default_base else None)
+    eff_sessions_dir = (
+        codex_sessions_dir
+        if codex_sessions_dir is not None
+        else (CODEX_SESSIONS_DIR if is_default_base else None)
+    )
+
+    prune_fd: Optional[int] = None
+    if eff_locks_dir is not None:
+        try:
+            _ensure_private_dir(eff_locks_dir)
+            prune_fd = _open_safe_lock_fd(eff_locks_dir / "prune.lock")
+        except OSError:
+            return {
+                "deleted": 0,
+                "skipped_unsafe_lock": 1,
+                "skipped_unsafe_platform": 0,
+                "errors": 1,
+            }
+        try:
+            fcntl.flock(prune_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(prune_fd)
+            return {
+                "deleted": 0,
+                "skipped_busy": 1,
+                "skipped_unsafe_platform": 0,
+                "errors": 0,
+            }
+
+    try:
+        uid = os.getuid()
+        now_ts = time.time()
+        cutoff_ts = now_ts - max(0, max_age_days) * 86400
+        orphan_cutoff_ts = now_ts - 86400
+
+        protected_run_dirs: Set[Path] = set()
+        protected_session_homes: Set[Path] = set()
+        if active_run_dir is not None:
+            try:
+                protected_run_dirs.add(active_run_dir.resolve())
+            except OSError:
+                pass
+        for extra_dir in active_run_dirs or ():
+            try:
+                protected_run_dirs.add(extra_dir.resolve())
+            except OSError:
+                pass
+
+        if eff_locks_dir is not None:
+            pool_info = probe_lock_pool(locks_dir=eff_locks_dir, check_barrier=False)
+            if pool_info.get("had_unreadable_meta"):
+                return {
+                    "deleted": 0,
+                    "skipped_unreadable_meta": 1,
+                    "skipped_unsafe_platform": 0,
+                    "errors": 0,
+                }
+            for holder in pool_info.get("active_runs") or []:
+                rd = holder.get("run_dir")
+                if isinstance(rd, str) and rd:
+                    try:
+                        protected_run_dirs.add(Path(rd).resolve())
+                    except OSError:
+                        pass
+                sh = holder.get("session_home")
+                if isinstance(sh, str) and sh:
+                    try:
+                        protected_session_homes.add(Path(sh).resolve())
+                    except OSError:
+                        pass
+
+        buckets: Dict[str, List[Tuple[float, Path, float]]] = {
+            "review": [],
+            "codex-turn": [],
+            "final-prep": [],
+        }
+        try:
+            entries = list(base_dir.iterdir())
+        except OSError:
+            return {"deleted": 0, "skipped_unsafe_platform": 0, "errors": 1}
+
+        for entry in entries:
+            m = RUN_DIR_NAME_RE.match(entry.name)
+            pm = PREP_DIR_NAME_RE.match(entry.name) if not m else None
+            if not m and not pm:
+                continue
+            try:
+                st = os.lstat(str(entry))
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != uid:
+                continue
+            if protected_run_dirs:
+                try:
+                    if entry.resolve() in protected_run_dirs:
+                        continue
+                except OSError:
+                    continue
+            if pm:
+                bucket = "final-prep"
+                ts_str = pm.group(1)
+            else:
+                assert m is not None
+                mode = m.group(1)
+                bucket = "codex-turn" if mode == "codex-turn" else "review"
+                ts_str = m.group(2)
+            try:
+                ts_val = _parse_run_dir_ts(ts_str)
+            except ValueError:
+                ts_val = st.st_mtime
+            buckets[bucket].append((ts_val, entry, st.st_mtime))
+
+        deleted = 0
+        errors = 0
+        for bucket_name, bucket_items in buckets.items():
+            bucket_items.sort(key=lambda it: it[0], reverse=True)
+            for ts_val, entry, mtime in bucket_items[max(0, keep_newest) :]:
+                if ts_val >= cutoff_ts:
+                    continue
+                if bucket_name != "final-prep":
+                    has_marker = (entry / "summary.json").exists() or (entry / "codex_turn.json").exists()
+                    if not has_marker and mtime >= orphan_cutoff_ts:
+                        continue
+                try:
+                    st_now = os.lstat(str(entry))
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st_now.st_mode) or not stat.S_ISDIR(st_now.st_mode) or st_now.st_uid != uid:
+                    continue
+                try:
+                    shutil.rmtree(str(entry))
+                    deleted += 1
+                except OSError:
+                    errors += 1
+
+        sessions_deleted = 0
+        if eff_sessions_dir is not None:
+            s_del, s_err = _prune_old_codex_sessions(
+                eff_sessions_dir,
+                max_age_days=max_age_days,
+                locks_dir=eff_locks_dir,
+                protected_session_homes=protected_session_homes,
+            )
+            sessions_deleted = s_del
+            errors += s_err
+
+        return {
+            "deleted": deleted,
+            "sessions_deleted": sessions_deleted,
+            "skipped_unsafe_platform": 0,
+            "errors": errors,
+        }
+    finally:
+        if prune_fd is not None:
+            try:
+                fcntl.flock(prune_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(prune_fd)
 
 
 def truncate_utf8(text: str, max_bytes: int) -> Tuple[str, bool]:
@@ -2249,8 +3405,9 @@ def _is_model_not_found(text: str) -> bool:
     return any(pat in low for pat in MODEL_NOT_FOUND_PATTERNS)
 
 
-def _extract_codex_error_text(stdout: str) -> str:
-    """Extract structured error messages from Codex JSONL stdout."""
+def _codex_errors(stdout: str) -> Tuple[str, str]:
+    """Return (last_terminal_failure, all_messages_for_quota_detection)."""
+    terminal = ""
     msgs: List[str] = []
     for line in (stdout or "").splitlines():
         line = line.strip()
@@ -2270,11 +3427,52 @@ def _extract_codex_error_text(stdout: str) -> str:
                 msgs.append(str(evt["error"]["message"]))
         elif etype == "turn.failed":
             err_obj = evt.get("error")
-            if isinstance(err_obj, dict) and err_obj.get("message"):
-                msgs.append(str(err_obj["message"]))
-            elif err_obj:
-                msgs.append(str(err_obj))
-    return "\n".join(msgs)
+            message = (err_obj.get("message") or err_obj) if isinstance(err_obj, dict) else err_obj
+            if message:
+                terminal = str(message).strip()
+                msgs.append(terminal)
+    return terminal, "\n".join(msgs)
+
+
+def _extract_codex_error_text(stdout: str) -> str:
+    """Backward-compatible helper returning all Codex structured error messages."""
+    return _codex_errors(stdout)[1]
+
+
+def _safe_codex_home_subdir(run_dir: Path, label: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", label or "codex").strip("._") or "codex"
+    return run_dir / f"codex-home-{safe}"
+
+
+def _cleanup_ephemeral_codex_home(iso_home: Path, run_dir: Path) -> None:
+    """Safely remove auto-created <run_dir>/codex-home-* directory (never touches run_dir itself)."""
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        return
+    try:
+        st = os.lstat(str(iso_home))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return
+        iso_res = iso_home.resolve()
+        run_res = run_dir.resolve()
+        if iso_res == run_res or iso_res.parent != run_res:
+            return
+        if not iso_res.name.startswith("codex-home-"):
+            return
+        shutil.rmtree(str(iso_res))
+    except OSError:
+        pass
+
+
+def _redact_file_inplace_if_contains(path: Path, secret: str) -> None:
+    """Sanitize a generated output file on disk if it contains an opaque provider key."""
+    if not secret or not path.is_file() or path.is_symlink():
+        return
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if secret in text:
+            path.write_text(text.replace(secret, "[REDACTED]"), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def run_codex_backend(
@@ -2289,6 +3487,8 @@ def run_codex_backend(
     codex_model: str = DEFAULT_CODEX_MODEL,
     codex_reasoning: str = DEFAULT_CODEX_REASONING,
     deadline: Optional[float] = None,
+    codex_home: Optional[Path] = None,
+    user_codex_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     codex_reasoning = _validate_codex_reasoning(codex_reasoning)
@@ -2317,19 +3517,31 @@ def run_codex_backend(
 
     last_eff_t = max(1, timeout)
     deadline_skipped = False
+    provider_key = ""
+    auto_ephemeral_home = ephemeral and codex_home is None
+    target_home = _safe_codex_home_subdir(run_dir, label) if auto_ephemeral_home else (codex_home or ISOLATED_CODEX_HOME)
+    used_homes: List[Path] = []
+    out_file = run_dir / f"{label}_last.txt"
 
     def _attempt(model_override: str) -> Tuple[int, str, str, bool, Path]:
-        nonlocal last_eff_t, deadline_skipped
+        nonlocal last_eff_t, deadline_skipped, provider_key
         eff_t = _remaining_timeout()
         if eff_t < 1:
             deadline_skipped = True
-            return -1, "", "deadline exhausted", True, run_dir / f"{label}_last.txt"
+            return -1, "", "deadline exhausted", True, out_file
         last_eff_t = eff_t
-        iso_home = prepare_isolated_codex_home(
-            codex_model=model_override,
-            reasoning_effort=codex_reasoning,
-        )
-        out_file = run_dir / f"{label}_last.txt"
+        provider_env: Dict[str, str] = {}
+        prep_kwargs: Dict[str, Any] = {
+            "codex_model": model_override,
+            "reasoning_effort": codex_reasoning,
+            "home_dir": target_home,
+            "provider_env_out": provider_env,
+        }
+        if user_codex_dir is not None:
+            prep_kwargs["user_codex_dir"] = user_codex_dir
+        iso_home = prepare_isolated_codex_home(**prep_kwargs)
+        if iso_home not in used_homes:
+            used_homes.append(iso_home)
         cmd = build_codex_command(
             repo_dir=repo_dir,
             schema_path=schema_path,
@@ -2340,10 +3552,19 @@ def run_codex_backend(
             codex_bin=codex_bin,
             codex_reasoning=codex_reasoning,
         )
+        if not provider_env:
+            _, provider = extract_user_codex_provider(iso_home / "config.toml")
+            ek, ek_valid = _extract_provider_env_key(provider)
+            if ek_valid:
+                ev = resolve_provider_env_value(ek)
+                if ev:
+                    provider_env[ek] = ev
+        provider_key = next(iter(provider_env.values()), "")
+        env = child_env({"CODEX_HOME": str(iso_home), **provider_env})
         rc, out, err, timed_out = run_subprocess_pg(
             cmd,
             cwd=str(repo_dir),
-            env=child_env({"CODEX_HOME": str(iso_home)}),
+            env=env,
             timeout=eff_t,
             stdin_text=prompt,
         )
@@ -2352,103 +3573,134 @@ def run_codex_backend(
     model_fallback = False
     effective_model = codex_model
     try:
-        rc, stdout, stderr, timed_out, out_file = _attempt(codex_model)
-        if (
-            not timed_out
-            and rc != 0
-            and codex_model
-            and _is_model_not_found(stdout + "\n" + stderr)
-            and _remaining_timeout() >= 5
-        ):
-            model_fallback = True
-            effective_model = ""
-            rc, stdout, stderr, timed_out, out_file = _attempt("")
-    except OSError as exc:
-        return {
-            "backend": label,
-            "model": effective_model or "codex-cli-default",
-            "requested_model": codex_model,
-            "reasoning_effort": codex_reasoning,
-            "model_fallback": model_fallback,
-            "ok": False,
-            "status": "error",
-            "duration_seconds": round(time.monotonic() - t0, 2),
-            "thread_id": thread_id,
-            "parsed": None,
-            "raw_text": "",
-            "usage": {},
-            "error": f"failed to launch codex: {exc}",
-        }
-
-    if timed_out:
-        err_msg = (
-            "codex skipped: total deadline exhausted"
-            if deadline_skipped
-            else f"codex timed out after {last_eff_t}s"
-        )
-        return {
-            "backend": label,
-            "model": effective_model or "codex-cli-default",
-            "requested_model": codex_model,
-            "reasoning_effort": codex_reasoning,
-            "model_fallback": model_fallback,
-            "ok": False,
-            "status": "timeout",
-            "duration_seconds": round(time.monotonic() - t0, 2),
-            "thread_id": thread_id,
-            "parsed": None,
-            "raw_text": "",
-            "usage": {},
-            "error": err_msg,
-        }
-
-    parsed_tid, jsonl_msg, usage = parse_codex_jsonl(stdout)
-    final_tid = parsed_tid or thread_id
-    raw_text = ""
-    if out_file.is_file():
         try:
-            raw_text = out_file.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            pass
-    if not raw_text:
-        raw_text = jsonl_msg.strip()
+            rc, stdout, stderr, timed_out, out_file = _attempt(codex_model)
+            if (
+                not timed_out
+                and rc != 0
+                and codex_model
+                and _is_model_not_found(stdout + "\n" + stderr)
+                and _remaining_timeout() >= 5
+            ):
+                model_fallback = True
+                effective_model = ""
+                rc, stdout, stderr, timed_out, out_file = _attempt("")
+        except OSError as exc:
+            err_str = f"failed to launch codex: {exc}"
+            if provider_key:
+                err_str = err_str.replace(provider_key, "[REDACTED]")
+            err_str = frc.redact_secrets(err_str)
+            return {
+                "backend": label,
+                "model": effective_model or "codex-cli-default",
+                "requested_model": codex_model,
+                "reasoning_effort": codex_reasoning,
+                "model_fallback": model_fallback,
+                "ok": False,
+                "status": "error",
+                "duration_seconds": round(time.monotonic() - t0, 2),
+                "thread_id": thread_id,
+                "parsed": None,
+                "raw_text": "",
+                "usage": {},
+                "error": err_str,
+            }
 
-    parsed = parse_json_payload(raw_text) if schema_path is not None else None
-    ok = rc == 0 and (parsed is not None if schema_path is not None else bool(raw_text))
-    error = ""
-    if ok and schema_path is not None and parsed is not None:
-        valid, reason = validate_schema_payload(parsed, schema_path)
-        if not valid:
-            ok = False
-            parsed = None
-            error = f"codex schema validation failed: {reason}"
-    if not ok and not error:
-        stderr_tail = (stderr or "").strip()[-500:]
-        if rc != 0:
-            error = f"codex exited {rc}: {stderr_tail or raw_text[-300:]}"
-        else:
-            error = "codex returned output that could not be parsed as JSON"
+        if provider_key:
+            _redact_file_inplace_if_contains(out_file, provider_key)
 
-    codex_err_text = _extract_codex_error_text(stdout)
-    status = "SUCCESS" if ok else "ERROR"
-    if not ok and _is_quota_error(f"{error}\n{stderr or ''}\n{codex_err_text}"):
-        status = "QUOTA_EXHAUSTED"
+        if timed_out:
+            err_msg = (
+                "codex skipped: total deadline exhausted"
+                if deadline_skipped
+                else f"codex timed out after {last_eff_t}s"
+            )
+            return {
+                "backend": label,
+                "model": effective_model or "codex-cli-default",
+                "requested_model": codex_model,
+                "reasoning_effort": codex_reasoning,
+                "model_fallback": model_fallback,
+                "ok": False,
+                "status": "timeout",
+                "duration_seconds": round(time.monotonic() - t0, 2),
+                "thread_id": thread_id,
+                "parsed": None,
+                "raw_text": "",
+                "usage": {},
+                "error": err_msg,
+            }
 
-    return {
-        "backend": label,
-        "model": effective_model or "codex-cli-default",
-        "requested_model": codex_model,
-        "reasoning_effort": codex_reasoning,
-        "model_fallback": model_fallback,
-        "ok": ok,
-        "status": status,
-        "duration_seconds": round(time.monotonic() - t0, 2),
-        "thread_id": final_tid,
-        "parsed": parsed,
-        "raw_text": raw_text,
-        "usage": usage,
-        "error": error,
-    }
+        parsed_tid, jsonl_msg, usage = parse_codex_jsonl(stdout)
+        final_tid = parsed_tid or thread_id
+        raw_text = ""
+        if out_file.is_file():
+            try:
+                raw_text = out_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+        if not raw_text:
+            raw_text = jsonl_msg.strip()
+
+        # Mask opaque provider key BEFORE parsing and persisting artifacts.
+        if provider_key:
+            if provider_key in raw_text:
+                raw_text = raw_text.replace(provider_key, "[REDACTED]")
+            _redact_file_inplace_if_contains(out_file, provider_key)
+
+        parsed = parse_json_payload(raw_text) if schema_path is not None else None
+        ok = rc == 0 and (parsed is not None if schema_path is not None else bool(raw_text))
+        error = ""
+        if ok and schema_path is not None and parsed is not None:
+            valid, reason = validate_schema_payload(parsed, schema_path)
+            if not valid:
+                ok = False
+                parsed = None
+                error = f"codex schema validation failed: {reason}"
+
+        terminal, codex_err_text = _codex_errors(stdout)
+        if not ok:
+            if not error:
+                if rc != 0:
+                    detail = terminal or (stderr or "").strip() or codex_err_text.strip() or raw_text
+                    error = f"codex exited {rc}: {detail}"
+                else:
+                    error = terminal or "codex returned output that could not be parsed as JSON"
+            if provider_key:
+                error = error.replace(provider_key, "[REDACTED]")
+            error = frc.redact_secrets(error)
+            if len(error) > 1500:
+                error = error[:1000] + " ... " + error[-495:]
+
+        status = "SUCCESS" if ok else "ERROR"
+        if not ok and _is_quota_error(f"{error}\n{stderr or ''}\n{codex_err_text}"):
+            status = "QUOTA_EXHAUSTED"
+
+        return {
+            "backend": label,
+            "model": effective_model or "codex-cli-default",
+            "requested_model": codex_model,
+            "reasoning_effort": codex_reasoning,
+            "model_fallback": model_fallback,
+            "ok": ok,
+            "status": status,
+            "duration_seconds": round(time.monotonic() - t0, 2),
+            "thread_id": final_tid,
+            "parsed": parsed,
+            "raw_text": raw_text,
+            "usage": usage,
+            "error": error,
+        }
+    finally:
+        # Always reconcile OAuth auth.json rotations (both ephemeral & stateful) before any cleanup.
+        for home_path in used_homes:
+            _reconcile_rotated_auth(
+                home_path,
+                user_codex_dir=user_codex_dir,
+                relink_after_sync=not auto_ephemeral_home,
+            )
+            if auto_ephemeral_home:
+                _cleanup_ephemeral_codex_home(home_path, run_dir)
 
 
 def build_agy_command(
@@ -4163,6 +5415,7 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         if not prior_block and not (args.focus or "").strip():
             extra_notes.append("Warning: --recheck invoked without --prior-summary or --focus; no baseline blockers supplied.")
     run_dir = create_run_dir("plan-check")
+    update_active_lease_metadata(run_dir=str(run_dir))
     if not getattr(args, "no_prune", False):
         prune_old_runs(active_run_dir=run_dir)
     total_budget = args.total_timeout if getattr(args, "total_timeout", 0) else (args.timeout + DEFAULT_TOTAL_OVERHEAD)
@@ -4240,6 +5493,7 @@ def cmd_code_review(args: argparse.Namespace) -> int:
         if not prior_block and not (args.focus or "").strip():
             extra_notes.append("Warning: --recheck invoked without --prior-summary or --focus; no baseline blockers supplied.")
     run_dir = create_run_dir("code-review")
+    update_active_lease_metadata(run_dir=str(run_dir))
     if not getattr(args, "no_prune", False):
         prune_old_runs(active_run_dir=run_dir)
     total_budget = args.total_timeout if getattr(args, "total_timeout", 0) else (args.timeout + DEFAULT_TOTAL_OVERHEAD)
@@ -4352,6 +5606,7 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + total_budget
 
     run_dir = create_run_dir("blind-council")
+    update_active_lease_metadata(run_dir=str(run_dir))
     if not getattr(args, "no_prune", False):
         prune_old_runs(active_run_dir=run_dir)
     wt_guard = _WorktreeGuard(repo_dir, bool(getattr(args, "no_worktree_check", False)))
@@ -4495,6 +5750,7 @@ def cmd_final_review(args: argparse.Namespace) -> int:
     guidelines = load_repo_guidelines(repo_dir)
 
     run_dir = create_run_dir("final-review")
+    update_active_lease_metadata(run_dir=str(run_dir))
     if not getattr(args, "no_prune", False):
         prune_old_runs(active_run_dir=run_dir)
 
@@ -4694,6 +5950,15 @@ def cmd_final_review(args: argparse.Namespace) -> int:
     return _emit_output(summary_payload, report_md, args.format)
 
 
+def _create_codex_session_home(codex_sessions_dir: Path = CODEX_SESSIONS_DIR) -> Path:
+    """Create a dedicated persistent per-session CODEX_HOME (never moved/renamed)."""
+    _ensure_private_dir(codex_sessions_dir)
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    session_home = codex_sessions_dir / f"session-{ts}-{uuid.uuid4().hex[:8]}"
+    _ensure_private_dir(session_home)
+    return session_home
+
+
 def cmd_codex_turn(args: argparse.Namespace) -> int:
     _validate_positive_timeouts(args.timeout)
     codex_reasoning = resolve_codex_reasoning("codex-turn", getattr(args, "codex_reasoning", None))
@@ -4709,6 +5974,22 @@ def cmd_codex_turn(args: argparse.Namespace) -> int:
         prompt = REVIEWER_PREAMBLE + prompt
 
     run_dir = create_run_dir("codex-turn")
+    update_active_lease_metadata(run_dir=str(run_dir))
+
+    created_new_session = False
+    req_tid = (args.thread_id or "").strip()
+    if req_tid:
+        lease = _ACTIVE_LOCK_LEASE
+        if lease is not None and lease.resolved_session_home is not None:
+            session_home = lease.resolved_session_home
+        else:
+            found = _lookup_codex_thread_session(req_tid, CODEX_SESSIONS_DIR)
+            session_home = found if found is not None else ISOLATED_CODEX_HOME
+    else:
+        session_home = _create_codex_session_home(CODEX_SESSIONS_DIR)
+        created_new_session = True
+        update_active_lease_metadata(session_home=str(session_home))
+
     schema_path = None if args.no_schema else REVIEW_SCHEMA_PATH
     res = run_codex_backend(
         prompt=prompt,
@@ -4717,16 +5998,41 @@ def cmd_codex_turn(args: argparse.Namespace) -> int:
         run_dir=run_dir,
         timeout=args.timeout,
         ephemeral=False,
-        thread_id=args.thread_id or None,
+        thread_id=req_tid or None,
         label="codex",
         codex_model=args.codex_model,
         codex_reasoning=codex_reasoning,
+        codex_home=session_home,
     )
+    final_tid = str(res.get("thread_id") or "").strip()
+    if created_new_session:
+        if final_tid:
+            try:
+                _record_codex_thread_session(final_tid, session_home, CODEX_SESSIONS_DIR)
+                update_active_lease_metadata(thread_id=final_tid)
+            except OSError:
+                pass
+        else:
+            # Round 1 failed before starting a Codex thread: clean up unused session dir
+            # (OAuth reconciliation already ran inside run_codex_backend's finally block).
+            if getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+                try:
+                    st = os.lstat(str(session_home))
+                    if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                        shutil.rmtree(str(session_home))
+                except OSError:
+                    pass
+    elif req_tid and session_home != ISOLATED_CODEX_HOME:
+        try:
+            _record_codex_thread_session(req_tid, session_home, CODEX_SESSIONS_DIR)
+        except OSError:
+            pass
+
     payload = {
         "schema_version": 2,
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "mode": "codex-turn",
-        "resumed": bool(args.thread_id),
+        "resumed": bool(req_tid),
         "run_dir": str(run_dir),
         **res,
     }
@@ -5101,9 +6407,16 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     codex_path = resolve_binary("codex")
     agy_path = resolve_binary("agy")
     user_codex_dir = Path.home() / ".codex"
-    provider_name, _ = extract_user_codex_provider(user_codex_dir / "config.toml")
+    provider_name, provider_kv = extract_user_codex_provider(user_codex_dir / "config.toml")
+    provider_env_key, provider_env_key_valid = _extract_provider_env_key(provider_kv)
+    raw_env_key_present = bool(provider_kv.get("env_key", "").strip())
 
     opus_enabled = is_opus_available()
+    pool = probe_lock_pool(
+        max_concurrent=resolve_max_concurrent(),
+        locks_dir=LOCKS_DIR,
+        barrier_path=LOCK_FILE_PATH,
+    )
     checks: Dict[str, Any] = {
         "python3": sys.version.split()[0],
         "python_ok": sys.version_info >= (3, 9),
@@ -5114,7 +6427,12 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "disable_guard_active": os.environ.get("ADVERSARIAL_COUNCIL_DISABLE") == "1",
         "active_harness_vars": get_active_harness_vars(),
         "lock_path": str(LOCK_FILE_PATH),
-        "lock_busy": probe_lock_busy(LOCK_FILE_PATH),
+        "locks_dir": str(LOCKS_DIR),
+        "lock_busy": bool(pool["lock_busy"]),
+        "deploy_lock_busy": bool(pool["deploy_lock_busy"]),
+        "max_concurrent": int(pool["max_concurrent"]),
+        "active_slots": int(pool["active_slots"]),
+        "active_runs": list(pool["active_runs"]),
         "codex_path": codex_path,
         "agy_path": agy_path,
         "codex_model_default": os.environ.get("ADVERSARIAL_COUNCIL_CODEX_MODEL", DEFAULT_CODEX_MODEL),
@@ -5125,6 +6443,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "deep_review_default_timeout": DEEP_REVIEW_DEFAULT_TIMEOUT,
         "codex_provider_detected": provider_name,
         "isolated_codex_home": str(ISOLATED_CODEX_HOME),
+        "codex_sessions_dir": str(CODEX_SESSIONS_DIR),
         "isolated_codex_unexpected_dirs": [
             d for d in ("plugins", "skills") if (ISOLATED_CODEX_HOME / d).exists()
         ],
@@ -5146,7 +6465,16 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         checks["codex_version"] = (v.stdout or v.stderr).strip()
         ls = subprocess.run([codex_path, "login", "status"], capture_output=True, text=True, timeout=15)
         checks["codex_login"] = (ls.stdout or ls.stderr).strip()
-        checks["codex_ok"] = ls.returncode == 0
+        if provider_name and raw_env_key_present:
+            key_present = bool(provider_env_key_valid and resolve_provider_env_value(provider_env_key))
+            checks["codex_auth_mode"] = (
+                f"provider_env_key:{provider_env_key}" if provider_env_key_valid else "provider_env_key:invalid"
+            )
+            checks["codex_env_key_present"] = key_present
+            checks["codex_ok"] = bool(codex_path and key_present)
+        else:
+            checks["codex_auth_mode"] = "codex_login"
+            checks["codex_ok"] = ls.returncode == 0
     else:
         checks["codex_ok"] = False
 
@@ -5226,9 +6554,18 @@ def _add_common_runtime_args(
         help="Allow running even when configured external orchestrator harness env vars are set",
     )
     parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=None,
+        help=(
+            f"Max concurrent adversarial-council slots on this host (1..{MAX_CONCURRENT_LIMIT}, "
+            f"default: {DEFAULT_MAX_CONCURRENT}; env: ADVERSARIAL_COUNCIL_MAX_CONCURRENT or host_config.json)"
+        ),
+    )
+    parser.add_argument(
         "--no-global-lock",
         action="store_true",
-        help="Skip per-user flock concurrency/re-entrancy lock",
+        help="Emergency bypass: skip per-user concurrency pool and deploy barrier lock",
     )
     parser.add_argument(
         "--no-semantic-merge",
@@ -5378,15 +6715,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    global _ACTIVE_LOCK_LEASE
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    lock_fd: Optional[int] = None
-    if args.command not in ("doctor", "stats"):
-        check_guards(allow_nested_harness=bool(getattr(args, "allow_nested_harness", False)))
-        if not bool(getattr(args, "no_global_lock", False)):
-            lock_fd = acquire_run_lock(args.command)
-
+    lease: Optional[LockLease] = None
     dispatch = {
         "plan-check": cmd_plan_check,
         "code-review": cmd_code_review,
@@ -5397,12 +6730,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "doctor": cmd_doctor,
     }
     try:
+        if args.command not in ("doctor", "stats"):
+            check_guards(allow_nested_harness=bool(getattr(args, "allow_nested_harness", False)))
+            if not bool(getattr(args, "no_global_lock", False)):
+                lease = acquire_run_lease(
+                    args.command,
+                    repo=getattr(args, "repo", None),
+                    max_concurrent=getattr(args, "max_concurrent", None),
+                    thread_id=(getattr(args, "thread_id", "") or "").strip(),
+                )
+                _ACTIVE_LOCK_LEASE = lease
         return dispatch[args.command](args)
+    except SystemExit:
+        raise
     except Exception as exc:
         sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
         return 1
     finally:
-        release_run_lock(lock_fd)
+        _ACTIVE_LOCK_LEASE = None
+        release_run_lease(lease)
 
 
 if __name__ == "__main__":

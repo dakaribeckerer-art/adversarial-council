@@ -65,35 +65,71 @@ PLUGIN_NAME="$(basename "$TARGET_DIR")"
 BACKUP_TGZ="$CACHE_DIR/adversarial-council-backup-$TS.tar.gz"
 STAGE_DIR="$CACHE_DIR/adversarial-council-stage-$TS"
 PREV_DIR="$CACHE_DIR/adversarial-council-prev-$TS"
-LOCK_DIR="$CACHE_DIR/adversarial-council"
+LOCK_DIR="$HOME/.cache/adversarial-council"
 LOCK_FILE="$LOCK_DIR/active.lock"
 CLONE_DIR=""
-LOCK_HELD=0
 
 cleanup() {
   if [ -n "$CLONE_DIR" ] && [ -d "$CLONE_DIR" ]; then
     rm -rf "$CLONE_DIR"
   fi
-  if [ "$LOCK_HELD" -eq 1 ]; then
-    exec 9>&- 2>/dev/null || true
-    LOCK_HELD=0
-  fi
 }
 trap cleanup EXIT
 
-acquire_optional_lock() {
-  if command -v flock >/dev/null 2>&1; then
-    mkdir -p "$LOCK_DIR"
-    chmod 700 "$LOCK_DIR"
-    exec 9>>"$LOCK_FILE"
-    if ! flock -n 9; then
-      echo "ERROR: active adversarial-council run holds $LOCK_FILE; refusing swap" >&2
-      exec 9>&-
-      return 3
-    fi
-    LOCK_HELD=1
+run_with_barrier_lock() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 (3.9+) is required to acquire deploy barrier lock $LOCK_FILE" >&2
+    return 1
   fi
-  return 0
+  python3 - "$LOCK_FILE" "$@" <<'PY'
+import fcntl, os, stat, subprocess, sys
+from pathlib import Path
+
+lock_path = Path(sys.argv[1])
+cmd = sys.argv[2:]
+uid = os.getuid()
+parent = lock_path.parent
+try:
+    st_dir = os.lstat(str(parent))
+except FileNotFoundError:
+    parent.mkdir(parents=True, exist_ok=True)
+    st_dir = os.lstat(str(parent))
+if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode) or st_dir.st_uid != uid:
+    sys.stderr.write(f"ERROR: refusing unsafe lock directory {parent}\n")
+    sys.exit(2)
+os.chmod(str(parent), 0o700)
+
+flags = os.O_RDWR | os.O_CREAT
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+try:
+    fd = os.open(str(lock_path), flags, 0o600)
+except OSError as exc:
+    sys.stderr.write(f"ERROR: refusing unsafe lock file {lock_path}: {exc}\n")
+    sys.exit(2)
+
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+    os.close(fd)
+    sys.stderr.write(f"ERROR: lock file {lock_path} is not a regular file owned by current uid\n")
+    sys.exit(2)
+
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    os.close(fd)
+    sys.stderr.write(f"ERROR: active adversarial-council run holds {lock_path}; refusing swap\n")
+    sys.exit(3)
+
+try:
+    rc = subprocess.run(cmd, close_fds=True).returncode
+finally:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+sys.exit(rc)
+PY
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
@@ -102,13 +138,13 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
   fi
   mkdir -p "$CACHE_DIR"
-  if ! acquire_optional_lock; then
-    exit 3
-  fi
-  tar -czf "$BACKUP_TGZ" -C "$PLUGINS_PARENT" "$PLUGIN_NAME"
-  rm -rf "$TARGET_DIR"
-  echo "Backed up to $BACKUP_TGZ and removed $TARGET_DIR"
-  exit 0
+  run_with_barrier_lock bash -c '
+    set -euo pipefail
+    tar -czf "$1" -C "$2" "$3"
+    rm -rf "$4"
+    echo "Backed up to $1 and removed $4"
+  ' _ "$BACKUP_TGZ" "$PLUGINS_PARENT" "$PLUGIN_NAME" "$TARGET_DIR"
+  exit $?
 fi
 
 # Determine source directory: local checkout if plugin.json sits next to install.sh,
@@ -186,50 +222,52 @@ if [ -e "$PREV_DIR" ]; then
   exit 1
 fi
 
-if ! acquire_optional_lock; then
-  rm -rf "$STAGE_DIR"
-  exit 3
-fi
+if ! run_with_barrier_lock bash -c '
+  set -euo pipefail
+  TARGET_DIR="$1"
+  STAGE_DIR="$2"
+  PREV_DIR="$3"
+  BACKUP_TGZ="$4"
+  PLUGINS_PARENT="$5"
+  PLUGIN_NAME="$6"
+  SWAP_DONE=0
+  rollback() {
+    local rc="${1:-$?}"
+    trap - ERR INT TERM
+    if [ "$rc" -eq 0 ]; then
+      rc=1
+    fi
+    echo "ERROR: install aborted/failed (rc=$rc); restoring previous install if needed..." >&2
+    if [ "$SWAP_DONE" -eq 0 ] && [ -d "$PREV_DIR" ] && [ ! -e "$TARGET_DIR" ]; then
+      mv "$PREV_DIR" "$TARGET_DIR"
+      echo "Restored $TARGET_DIR from $PREV_DIR" >&2
+    elif [ "$SWAP_DONE" -eq 0 ] && [ -d "$PREV_DIR" ] && [ -d "$TARGET_DIR" ]; then
+      rm -rf "$TARGET_DIR"
+      mv "$PREV_DIR" "$TARGET_DIR"
+      echo "Restored $TARGET_DIR from $PREV_DIR (removed partial target)" >&2
+    fi
+    rm -rf "$STAGE_DIR"
+    exit "$rc"
+  }
+  trap "rollback \$?" ERR
+  trap "rollback 130" INT
+  trap "rollback 143" TERM
 
-SWAP_DONE=0
-rollback() {
-  local rc="${1:-$?}"
+  if [ -d "$TARGET_DIR" ]; then
+    tar -czf "$BACKUP_TGZ" -C "$PLUGINS_PARENT" "$PLUGIN_NAME"
+    echo "Backed up previous install to $BACKUP_TGZ"
+    mv "$TARGET_DIR" "$PREV_DIR"
+  fi
+  mv "$STAGE_DIR" "$TARGET_DIR"
+  SWAP_DONE=1
   trap - ERR INT TERM
-  if [ "$rc" -eq 0 ]; then
-    rc=1
+  if [ -d "$PREV_DIR" ]; then
+    rm -rf "$PREV_DIR"
   fi
-  echo "ERROR: install aborted/failed (rc=$rc); restoring previous install if needed..." >&2
-  if [ "$SWAP_DONE" -eq 0 ] && [ -d "$PREV_DIR" ] && [ ! -e "$TARGET_DIR" ]; then
-    mv "$PREV_DIR" "$TARGET_DIR"
-    echo "Restored $TARGET_DIR from $PREV_DIR" >&2
-  elif [ "$SWAP_DONE" -eq 0 ] && [ -d "$PREV_DIR" ] && [ -d "$TARGET_DIR" ]; then
-    rm -rf "$TARGET_DIR"
-    mv "$PREV_DIR" "$TARGET_DIR"
-    echo "Restored $TARGET_DIR from $PREV_DIR" >&2
-  fi
+' _ "$TARGET_DIR" "$STAGE_DIR" "$PREV_DIR" "$BACKUP_TGZ" "$PLUGINS_PARENT" "$PLUGIN_NAME"; then
+  swap_rc=$?
   rm -rf "$STAGE_DIR"
-  exit "$rc"
-}
-trap 'rollback $?' ERR
-trap 'rollback 130' INT
-trap 'rollback 143' TERM
-
-if [ -d "$TARGET_DIR" ]; then
-  tar -czf "$BACKUP_TGZ" -C "$PLUGINS_PARENT" "$PLUGIN_NAME"
-  echo "Backed up previous install to $BACKUP_TGZ"
-  mv "$TARGET_DIR" "$PREV_DIR"
-fi
-mv "$STAGE_DIR" "$TARGET_DIR"
-SWAP_DONE=1
-trap - ERR INT TERM
-
-if [ -d "$PREV_DIR" ]; then
-  rm -rf "$PREV_DIR"
-fi
-
-if [ "$LOCK_HELD" -eq 1 ]; then
-  exec 9>&- 2>/dev/null || true
-  LOCK_HELD=0
+  exit "$swap_rc"
 fi
 
 echo "Installed adversarial-council at $TARGET_DIR (variant: $RULES_VARIANT)"

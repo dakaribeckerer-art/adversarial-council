@@ -18,7 +18,7 @@ Do **NOT** automatically run `/plan-check`, `/cross-review`, `/blind-council`, `
 Invoke them **ONLY** when the user explicitly triggers one of the slash commands or explicitly asks for an adversarial council review.
 
 - **Partial & error handling**: When `partial: true`, use the surviving backend's findings and clearly report which backend degraded. When `verdict: "error"` (zero backends succeeded), NEVER treat it as a pass — retry once or escalate the error to the user.
-- **Busy lock handling (`exit 3`)**: If `council_runner.py` exits with code `3` (`busy`), report that another council run is currently active and never treat `exit 3` as a passing review.
+- **Busy lock handling (`exit 3`)**: Multiple sessions may run concurrently up to the configured slot limit (`default: 3`, `--max-concurrent` / `ADVERSARIAL_COUNCIL_MAX_CONCURRENT`, with single-repo exclusion for `final-review` and single-thread exclusion for `codex-turn`). If `council_runner.py` exits with code `3` (`busy: true`, reporting `busy_reason` and `holders`), report which active run(s) hold the lock/slots and never treat `exit 3` as a passing review.
 - **Host model profile (`host_config.json`: `opus_available: false`)**: This host is configured for Gemini + Codex (`claude-opus-5-5-*` unavailable). All council commands run in 2-vendor cross-family mode (`codex` `gpt-6.3-astra` + `gemini` via `agy`):
   - `plan-check` and `code-review`: `codex` (`effort=high`) + `gemini-4-neon-xhigh`.
   - `blind-council`: `codex` (`effort=xhigh` on clean Pass 1, `high` on `--recheck`) + `gemini-4-neon-xhigh`, with Stage 2 `codex (high) <-> gemini-4-neon-medium`.

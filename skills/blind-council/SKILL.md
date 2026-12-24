@@ -26,7 +26,7 @@ Run a **blind 3-vendor parallel council** across OpenAI (**Codex**), Anthropic (
 ## Rules
 
 - **Anti-recursion**: Never run this skill when `ADVERSARIAL_COUNCIL_NESTED=1` or `ADVERSARIAL_COUNCIL_DISABLE=1` is set, when executing inside a reviewer prompt (`[ADVERSARIAL-COUNCIL-REVIEWER]`), inside configured external orchestrator harnesses (`ADVERSARIAL_COUNCIL_HARNESS_VARS`), or inside a Swarm worker.
-- **Exit code handling**: `exit 2` means blocked by recursion/harness guard; `exit 3` (`busy: true`) means another council run holds the lock — wait/retry or report busy, NEVER treat `exit 3` as a pass.
+- **Exit code handling**: `exit 2` means blocked by recursion/harness/unsafe-lock guard; `exit 3` (`busy: true`, with `busy_reason` and `holders`) means all concurrency slots (`default: 3`) are busy or a deploy barrier is active — wait/retry or report busy, NEVER treat `exit 3` as a pass.
 - **Quota handling (`QUOTA_EXHAUSTED`)**: If `opus` hits `QUOTA_EXHAUSTED`, report it explicitly and rely on surviving `codex + gemini` results without looping (rerun with `--backends codex,gemini` until quota resets).
 - **Strict read-only**: Never modify repository files or plans during the council.
 - **Output language**: Match the user's language in the final report and chat summary.
@@ -50,7 +50,7 @@ Run a **blind 3-vendor parallel council** across OpenAI (**Codex**), Anthropic (
      --repo "<active-repo-or-cwd>" \
      --uncommitted
    ```
-   - Optional flags: `--recheck` (Pass 2 convergence mode — defaults to `codex,gemini` unless `--backends` is explicitly passed), `--prior-summary <run_dir>/summary.json` (loads prior active `P0`/`P1` blockers for `--recheck`), `--backends codex,opus,gemini` (default all 3 on Pass 1), `--codex-model <slug>` (default `gpt-6.3-astra`), `--codex-reasoning <effort>` (default `xhigh` on Pass 1, `high` on `--recheck` & Stage 2), `--gemini-model <slug>` (default `gemini-4-neon-xhigh`), `--stage2-gemini-model <slug>` (default `gemini-4-neon-medium`), `--no-cross-exam`, `--no-semantic-merge`, `--no-prune`, `--no-worktree-check`, `--focus "<area>"`, `--timeout 780`, `--total-timeout 1080`.
+   - Optional flags: `--recheck` (Pass 2 convergence mode — defaults to `codex,gemini` unless `--backends` is explicitly passed), `--prior-summary <run_dir>/summary.json` (loads prior active `P0`/`P1` blockers for `--recheck`), `--backends codex,opus,gemini` (default all 3 on Pass 1), `--codex-model <slug>` (default `gpt-6.3-astra`), `--codex-reasoning <effort>` (default `xhigh` on Pass 1, `high` on `--recheck` & Stage 2), `--gemini-model <slug>` (default `gemini-4-neon-xhigh`), `--stage2-gemini-model <slug>` (default `gemini-4-neon-medium`), `--no-cross-exam`, `--no-semantic-merge`, `--no-prune`, `--no-worktree-check`, `--max-concurrent <N>` (default `3`), `--focus "<area>"`, `--timeout 780`, `--total-timeout 1080`.
    - Stage 1 executes all reviewers blindly in parallel (consolidating symptoms by root cause without dropping any `P0`/`P1` blocker), then freezes content-hash group IDs after deterministic + optional `gemini-helium-low` clustering.
    - Stage 2 routes each single-family `P0`/`P1` finding to non-Opus independent peers first (`codex <-> gemini-4-neon-medium`, `opus -> codex + gemini`; `claude-opus-5-5-medium` runs only as fallback or to corroborate a single-peer refutation of a lone `P0`). A lone finding is marked `refuted` only when every assigned examiner answered `refuted`.
 3. **Act as Chairman**:

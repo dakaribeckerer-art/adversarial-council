@@ -1205,7 +1205,7 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
     def test_skill_docs_and_manifest_v230_guardrails(self) -> None:
         plugin_root = SCRIPT_DIR.parent
         manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "2.3.4")
+        self.assertEqual(manifest["version"], "2.4.0")
         fr_skill = (plugin_root / "skills" / "final-review" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("gemini-4-carbon-high", fr_skill)
         self.assertIn("gemini-helium-medium", fr_skill)
@@ -2365,8 +2365,13 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             ns = cr.build_parser().parse_args(["doctor"])
 
             # With opus_available=false -> doctor passes with 5 Gemini models.
+            empty_locks = d / "locks"
+            empty_barrier = d / "active.lock"
             buf1 = io.StringIO()
             with mock.patch.object(cr, "HOST_CONFIG_PATH", cfg_path), \
+                 mock.patch.object(cr, "LOCKS_DIR", empty_locks), \
+                 mock.patch.object(cr, "LOCK_FILE_PATH", empty_barrier), \
+                 mock.patch.object(cr, "extract_user_codex_provider", return_value=(None, {})), \
                  mock.patch.object(cr, "resolve_binary", side_effect=fake_which), \
                  mock.patch.object(cr.subprocess, "run", side_effect=fake_subproc), \
                  redirect_stdout(buf1):
@@ -2383,7 +2388,10 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
 
             # Without host_config.json (opus_available=True) -> same Gemini-only list fails doctor.
             buf2 = io.StringIO()
-            with mock.patch.object(cr, "resolve_binary", side_effect=fake_which), \
+            with mock.patch.object(cr, "LOCKS_DIR", empty_locks), \
+                 mock.patch.object(cr, "LOCK_FILE_PATH", empty_barrier), \
+                 mock.patch.object(cr, "extract_user_codex_provider", return_value=(None, {})), \
+                 mock.patch.object(cr, "resolve_binary", side_effect=fake_which), \
                  mock.patch.object(cr.subprocess, "run", side_effect=fake_subproc), \
                  redirect_stdout(buf2):
                 rc2 = cr.cmd_doctor(ns)
@@ -2797,6 +2805,803 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
             saved_sum = json.loads((rd_nu / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(any("\\udcff" in p or "bad-" in p for p in saved_sum["worktree_changed_paths"]))
             self.assertIn("bad-", (rd_nu / "report.md").read_text(encoding="utf-8"))
+
+
+class TestConcurrencyAndIsolationV240(unittest.TestCase):
+    def _spawn_lease_holder(
+        self,
+        *,
+        locks_dir: Path,
+        barrier_path: Path,
+        sessions_dir: Path,
+        mode: str = "plan-check",
+        repo: str = ".",
+        max_concurrent: int = 2,
+        thread_id: str = "",
+        run_dir: str = "",
+        session_home: str = "",
+        hold: bool = True,
+    ) -> subprocess.Popen:
+        script = (
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
+            "import council_runner as cr\n"
+            "lease = cr.acquire_run_lease(\n"
+            f"    {mode!r},\n"
+            f"    repo={repo!r},\n"
+            f"    max_concurrent={max_concurrent!r},\n"
+            f"    thread_id={thread_id!r},\n"
+            f"    locks_dir=Path({str(locks_dir)!r}),\n"
+            f"    barrier_path=Path({str(barrier_path)!r}),\n"
+            f"    codex_sessions_dir=Path({str(sessions_dir)!r}),\n"
+            ")\n"
+            "cr._ACTIVE_LOCK_LEASE = lease\n"
+            f"if {run_dir!r}:\n"
+            f"    cr.update_active_lease_metadata(run_dir={run_dir!r})\n"
+            f"if {session_home!r}:\n"
+            f"    cr.update_active_lease_metadata(session_home={session_home!r})\n"
+            "print(json.dumps({'acquired': True, 'slot': lease.slot, 'meta': lease.metadata}), flush=True)\n"
+            f"if {hold!r}:\n"
+            "    sys.stdin.readline()\n"
+            "cr._ACTIVE_LOCK_LEASE = None\n"
+            "cr.release_run_lease(lease)\n"
+        )
+        return subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def _release_holder(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write("done\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def test_v240_resolve_max_concurrent_precedence_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "host_config.json"
+            cfg.write_text(json.dumps({"max_concurrent": 4}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADVERSARIAL_COUNCIL_MAX_CONCURRENT", None)
+                self.assertEqual(cr.resolve_max_concurrent(config_path=Path(td) / "missing.json"), 3)
+                self.assertEqual(cr.resolve_max_concurrent(config_path=cfg), 4)
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_MAX_CONCURRENT": "5"}):
+                self.assertEqual(cr.resolve_max_concurrent(config_path=cfg), 5)
+                self.assertEqual(cr.resolve_max_concurrent(2, config_path=cfg), 2)
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_MAX_CONCURRENT": "99"}):
+                self.assertEqual(cr.resolve_max_concurrent(config_path=cfg), cr.MAX_CONCURRENT_LIMIT)
+            with self.assertRaises(ValueError):
+                cr.resolve_max_concurrent(0)
+            with self.assertRaises(ValueError):
+                cr.resolve_max_concurrent(cr.MAX_CONCURRENT_LIMIT + 1)
+
+    def test_v240_multiprocess_slot_pool_exhaustion_holders_and_release(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            locks_dir = base / "locks"
+            barrier = base / "active.lock"
+            sessions = base / "sessions"
+            repo_a = base / "repo_a"
+            repo_b = base / "repo_b"
+            repo_a.mkdir()
+            repo_b.mkdir()
+            p1 = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="plan-check", repo=str(repo_a), max_concurrent=2,
+                run_dir="/tmp/adversarial-council-plan-check-20261224-010101-11111111",
+            )
+            p2 = None
+            try:
+                line1 = p1.stdout.readline()
+                info1 = json.loads(line1)
+                self.assertTrue(info1["acquired"])
+                self.assertEqual(info1["slot"], 0)
+
+                p2 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="code-review", repo=str(repo_b), max_concurrent=2,
+                    run_dir="/tmp/adversarial-council-code-review-20261224-010102-22222222",
+                )
+                line2 = p2.stdout.readline()
+                info2 = json.loads(line2)
+                self.assertTrue(info2["acquired"])
+                self.assertEqual(info2["slot"], 1)
+
+                # 3rd contender must exit 3 with holders list of length 2.
+                p3 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="blind-council", repo=str(repo_a), max_concurrent=2, hold=False,
+                )
+                out3, _ = p3.communicate(timeout=10)
+                self.assertEqual(p3.returncode, 3)
+                payload3 = json.loads(out3)
+                self.assertTrue(payload3["busy"])
+                self.assertEqual(payload3["busy_reason"], "slots_exhausted")
+                self.assertEqual(payload3["max_concurrent"], 2)
+                self.assertEqual(payload3["active_slots"], 2)
+                self.assertEqual(len(payload3["holders"]), 2)
+                holder_modes = {h["mode"] for h in payload3["holders"]}
+                self.assertEqual(holder_modes, {"plan-check", "code-review"})
+                for h in payload3["holders"]:
+                    self.assertTrue(h["pid"])
+                    self.assertTrue(h["repo"])
+                    self.assertTrue(h["run_dir"])
+                    self.assertTrue(h["started_at"])
+
+                # Release slot 0 -> 4th process acquires slot 0 cleanly.
+                self._release_holder(p1)
+                p4 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="plan-check", repo=str(repo_a), max_concurrent=2, hold=False,
+                )
+                out4, _ = p4.communicate(timeout=10)
+                self.assertEqual(p4.returncode, 0)
+                self.assertEqual(json.loads(out4)["slot"], 0)
+            finally:
+                self._release_holder(p1)
+                if p2 is not None:
+                    self._release_holder(p2)
+
+    def test_v240_multiprocess_shared_deploy_barrier_active_lock(self) -> None:
+        import fcntl as _fcntl
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            locks_dir = base / "locks"
+            barrier = base / "active.lock"
+            sessions = base / "sessions"
+            p1 = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="plan-check", repo=str(base), max_concurrent=3,
+            )
+            p2 = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="code-review", repo=str(base), max_concurrent=3,
+            )
+            try:
+                self.assertTrue(json.loads(p1.stdout.readline())["acquired"])
+                self.assertTrue(json.loads(p2.stdout.readline())["acquired"])
+
+                # External deployer trying LOCK_EX on active.lock MUST be blocked.
+                dfd = os.open(str(barrier), os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        _fcntl.flock(dfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                finally:
+                    os.close(dfd)
+
+                # Release both runners -> deployer acquires LOCK_EX -> new runner exits 3 (deploy_in_progress).
+                self._release_holder(p1)
+                self._release_holder(p2)
+
+                dfd2 = os.open(str(barrier), os.O_RDWR)
+                try:
+                    _fcntl.flock(dfd2, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    pool = cr.probe_lock_pool(max_concurrent=3, locks_dir=locks_dir, barrier_path=barrier)
+                    self.assertTrue(pool["deploy_lock_busy"])
+                    self.assertTrue(pool["lock_busy"])
+
+                    p3 = self._spawn_lease_holder(
+                        locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                        mode="plan-check", repo=str(base), max_concurrent=3, hold=False,
+                    )
+                    out3, _ = p3.communicate(timeout=10)
+                    self.assertEqual(p3.returncode, 3)
+                    self.assertEqual(json.loads(out3)["busy_reason"], "deploy_in_progress")
+                finally:
+                    _fcntl.flock(dfd2, _fcntl.LOCK_UN)
+                    os.close(dfd2)
+            finally:
+                self._release_holder(p1)
+                self._release_holder(p2)
+
+    def test_v240_multiprocess_scoped_final_review_repo_and_codex_turn_thread_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            locks_dir = base / "locks"
+            barrier = base / "active.lock"
+            sessions = base / "sessions"
+            repo1 = base / "repo1"
+            sub1 = repo1 / "subdir"
+            repo2 = base / "repo2"
+            sub1.mkdir(parents=True)
+            repo2.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=str(repo1), check=True)
+            subprocess.run(["git", "init", "-q"], cwd=str(repo2), check=True)
+
+            p_fr1 = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="final-review", repo=str(repo1), max_concurrent=3,
+            )
+            p_pc = None
+            p_fr2 = None
+            p_ct1 = None
+            try:
+                self.assertTrue(json.loads(p_fr1.stdout.readline())["acquired"])
+
+                # Second final-review targeting repo1/subdir hits the SAME git toplevel -> exit 3!
+                p_fr_dup = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="final-review", repo=str(sub1), max_concurrent=3, hold=False,
+                )
+                out_dup, _ = p_fr_dup.communicate(timeout=10)
+                self.assertEqual(p_fr_dup.returncode, 3)
+                self.assertEqual(json.loads(out_dup)["busy_reason"], "repo_final_review_active")
+
+                # Sibling plan-check on repo1 AND final-review on repo2 both succeed concurrently.
+                p_pc = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="plan-check", repo=str(repo1), max_concurrent=3,
+                )
+                self.assertTrue(json.loads(p_pc.stdout.readline())["acquired"])
+                p_fr2 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="final-review", repo=str(repo2), max_concurrent=3,
+                )
+                self.assertTrue(json.loads(p_fr2.stdout.readline())["acquired"])
+
+                self._release_holder(p_fr1)
+                self._release_holder(p_pc)
+                self._release_holder(p_fr2)
+
+                # Same codex-turn thread_id contention -> thread_locked.
+                s_home = cr._create_codex_session_home(sessions)
+                cr._record_codex_thread_session("tid-111", s_home, sessions)
+                p_ct1 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="codex-turn", repo=str(repo1), max_concurrent=3, thread_id="tid-111",
+                )
+                self.assertTrue(json.loads(p_ct1.stdout.readline())["acquired"])
+                p_ct_dup = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="codex-turn", repo=str(repo1), max_concurrent=3, thread_id="tid-111", hold=False,
+                )
+                out_ct, _ = p_ct_dup.communicate(timeout=10)
+                self.assertEqual(p_ct_dup.returncode, 3)
+                self.assertEqual(json.loads(out_ct)["busy_reason"], "thread_locked")
+                self._release_holder(p_ct1)
+
+                # Two distinct legacy thread_ids (missing pointers) -> 2nd exits 3 (legacy_codex_home_busy).
+                p_ct1 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="codex-turn", repo=str(repo1), max_concurrent=3, thread_id="legacy-aaa",
+                )
+                self.assertTrue(json.loads(p_ct1.stdout.readline())["acquired"])
+                p_leg2 = self._spawn_lease_holder(
+                    locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                    mode="codex-turn", repo=str(repo1), max_concurrent=3, thread_id="legacy-bbb", hold=False,
+                )
+                out_leg, _ = p_leg2.communicate(timeout=10)
+                self.assertEqual(p_leg2.returncode, 3)
+                self.assertEqual(json.loads(out_leg)["busy_reason"], "legacy_codex_home_busy")
+            finally:
+                for p in (p_fr1, p_pc, p_fr2, p_ct1):
+                    if p is not None:
+                        self._release_holder(p)
+
+    def test_v240_multiprocess_parallel_codex_home_isolation_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            user_codex = base / "user_codex"
+            user_codex.mkdir()
+            (user_codex / "auth.json").write_text('{"auth_mode":"chatgpt","tokens":{"account_id":"acc-1"}}', encoding="utf-8")
+            (user_codex / "config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+
+            # Fake codex binary verifies CODEX_HOME/config.toml stays unchanged across sleep.
+            fake_codex = base / "fake_codex.py"
+            fake_codex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, stat, sys, time\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "out_file = Path(args[args.index('-o') + 1])\n"
+                "home = Path(os.environ['CODEX_HOME'])\n"
+                "cfg_path = home / 'config.toml'\n"
+                "before = cfg_path.read_text(encoding='utf-8')\n"
+                "home_mode = stat.S_IMODE(os.lstat(str(home)).st_mode)\n"
+                "cfg_mode = stat.S_IMODE(os.lstat(str(cfg_path)).st_mode)\n"
+                "time.sleep(0.35)\n"
+                "after = cfg_path.read_text(encoding='utf-8')\n"
+                "assert before == after, 'config.toml mutated concurrently'\n"
+                "assert home_mode == 0o700, f'bad home_mode {oct(home_mode)}'\n"
+                "assert cfg_mode == 0o600, f'bad cfg_mode {oct(cfg_mode)}'\n"
+                "effort = ''\n"
+                "for ln in after.splitlines():\n"
+                "    if ln.startswith('model_reasoning_effort'):\n"
+                "        effort = ln.split('=', 1)[1].strip().strip('\"')\n"
+                "payload = {'effort': effort, 'codex_home': str(home)}\n"
+                "out_file.write_text(json.dumps(payload), encoding='utf-8')\n"
+                "print(json.dumps({'type': 'thread.started', 'thread_id': 't-' + effort}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(str(fake_codex), 0o755)
+
+            rd1 = base / "run1"
+            rd2 = base / "run2"
+            rd1.mkdir()
+            rd2.mkdir()
+
+            def _spawn_worker(run_dir: Path, effort: str) -> subprocess.Popen:
+                code = (
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    "from unittest import mock\n"
+                    f"sys.path.insert(0, {str(SCRIPT_DIR)!r})\n"
+                    "import council_runner as cr\n"
+                    f"with mock.patch.object(cr, 'resolve_binary', return_value={str(fake_codex)!r}):\n"
+                    f"    res = cr.run_codex_backend('hello', Path({str(base)!r}), None, Path({str(run_dir)!r}), 30, "
+                    f"ephemeral=True, codex_reasoning={effort!r}, user_codex_dir=Path({str(user_codex)!r}))\n"
+                    "print(json.dumps(res))\n"
+                )
+                return subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            w1 = _spawn_worker(rd1, "high")
+            w2 = _spawn_worker(rd2, "xhigh")
+            out1, err1 = w1.communicate(timeout=15)
+            out2, err2 = w2.communicate(timeout=15)
+            self.assertEqual(w1.returncode, 0, err1)
+            self.assertEqual(w2.returncode, 0, err2)
+            r1 = json.loads(out1)
+            r2 = json.loads(out2)
+            self.assertTrue(r1["ok"], r1)
+            self.assertTrue(r2["ok"], r2)
+            p1_data = json.loads(r1["raw_text"])
+            p2_data = json.loads(r2["raw_text"])
+            self.assertEqual(p1_data["effort"], "high")
+            self.assertEqual(p2_data["effort"], "xhigh")
+            self.assertNotEqual(p1_data["codex_home"], p2_data["codex_home"])
+            # Ephemeral codex-home-* dirs must be cleaned up automatically after exit.
+            self.assertFalse((rd1 / "codex-home-codex").exists())
+            self.assertFalse((rd2 / "codex-home-codex").exists())
+            self.assertTrue((rd1 / "codex_last.txt").is_file())
+            self.assertTrue((rd2 / "codex_last.txt").is_file())
+
+    def test_v240_stateful_codex_turn_per_session_home_resume_and_failed_cleanup(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sessions = base / "codex-sessions"
+            prompt_f = base / "prompt.txt"
+            prompt_f.write_text("Attack this target", encoding="utf-8")
+            seen_homes: List[Path] = []
+
+            def fake_codex_backend(**kwargs):
+                seen_homes.append(kwargs["codex_home"])
+                tid = kwargs.get("thread_id") or f"tid-{len(seen_homes)}"
+                return {
+                    "backend": "codex", "model": "gpt-6.3-astra", "ok": True,
+                    "status": "SUCCESS", "duration_seconds": 0.1, "thread_id": tid,
+                    "parsed": None, "raw_text": "ok", "usage": {}, "error": "",
+                }
+
+            parser = cr.build_parser()
+            with mock.patch.object(cr, "CODEX_SESSIONS_DIR", sessions), \
+                 mock.patch.object(cr, "run_codex_backend", side_effect=fake_codex_backend):
+                # Round 1 for two independent sessions.
+                for idx in (1, 2):
+                    rd = base / f"r1_{idx}"
+                    rd.mkdir()
+                    args = parser.parse_args(["codex-turn", "--repo", str(base), "--prompt-file", str(prompt_f), "--no-schema"])
+                    with mock.patch.object(cr, "create_run_dir", return_value=rd), redirect_stdout(io.StringIO()):
+                        self.assertEqual(cr.cmd_codex_turn(args), 0)
+
+                self.assertEqual(len(seen_homes), 2)
+                self.assertNotEqual(seen_homes[0], seen_homes[1])
+
+                # Round 2 resumes each thread in its exact original session_home.
+                for tid, expected_home in (("tid-1", seen_homes[0]), ("tid-2", seen_homes[1])):
+                    rd = base / f"r2_{tid}"
+                    rd.mkdir()
+                    args = parser.parse_args([
+                        "codex-turn", "--repo", str(base), "--prompt-file", str(prompt_f),
+                        "--thread-id", tid, "--no-schema",
+                    ])
+                    with mock.patch.object(cr, "create_run_dir", return_value=rd), redirect_stdout(io.StringIO()):
+                        self.assertEqual(cr.cmd_codex_turn(args), 0)
+                    self.assertEqual(seen_homes[-1].resolve(), expected_home.resolve())
+
+            # Failed Round 1 with no thread_id must remove its unused session-* directory.
+            def fake_fail(**kwargs):
+                seen_homes.append(kwargs["codex_home"])
+                return {
+                    "backend": "codex", "model": "gpt-6.3-astra", "ok": False,
+                    "status": "ERROR", "duration_seconds": 0.1, "thread_id": None,
+                    "parsed": None, "raw_text": "", "usage": {}, "error": "boom",
+                }
+
+            rd_fail = base / "r_fail"
+            rd_fail.mkdir()
+            args_fail = parser.parse_args(["codex-turn", "--repo", str(base), "--prompt-file", str(prompt_f), "--no-schema"])
+            with mock.patch.object(cr, "CODEX_SESSIONS_DIR", sessions), \
+                 mock.patch.object(cr, "create_run_dir", return_value=rd_fail), \
+                 mock.patch.object(cr, "run_codex_backend", side_effect=fake_fail), \
+                 redirect_stdout(io.StringIO()):
+                self.assertEqual(cr.cmd_codex_turn(args_fail), 1)
+            self.assertFalse(seen_homes[-1].exists())
+
+    def test_v240_oauth_auth_rotation_sync_same_fs_and_account_guard(self) -> None:
+        import stat as _stat
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            u_dir = base / "user_codex"
+            iso = base / "iso_home"
+            sync_lock = base / "locks" / "auth-sync.lock"
+            u_dir.mkdir()
+            iso.mkdir()
+            (u_dir / "auth.json").write_text(
+                json.dumps({
+                    "auth_mode": "chatgpt",
+                    "last_refresh": "2026-12-20T00:00:00Z",
+                    "tokens": {"account_id": "acc-1", "refresh_token": "old-tok"},
+                }),
+                encoding="utf-8",
+            )
+            os.chmod(str(u_dir / "auth.json"), 0o600)
+
+            # 1. Newer same-account rotated auth.json replaces user_codex/auth.json atomically (0600).
+            (iso / "auth.json").write_text(
+                json.dumps({
+                    "auth_mode": "chatgpt",
+                    "last_refresh": "2026-12-24T10:00:00Z",
+                    "tokens": {"account_id": "acc-1", "refresh_token": "new-tok"},
+                }),
+                encoding="utf-8",
+            )
+            synced = cr._reconcile_rotated_auth(iso, u_dir, sync_lock_path=sync_lock, relink_after_sync=True)
+            self.assertTrue(synced)
+            updated = json.loads((u_dir / "auth.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["tokens"]["refresh_token"], "new-tok")
+            self.assertEqual(_stat.S_IMODE(os.lstat(str(u_dir / "auth.json")).st_mode), 0o600)
+            self.assertTrue((iso / "auth.json").is_symlink())
+
+            # 2. Older timestamp does NOT overwrite newer user_codex/auth.json.
+            (iso / "auth.json").unlink()
+            (iso / "auth.json").write_text(
+                json.dumps({
+                    "auth_mode": "chatgpt",
+                    "last_refresh": "2026-12-21T00:00:00Z",
+                    "tokens": {"account_id": "acc-1", "refresh_token": "stale-tok"},
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(cr._reconcile_rotated_auth(iso, u_dir, sync_lock_path=sync_lock))
+            self.assertEqual(json.loads((u_dir / "auth.json").read_text(encoding="utf-8"))["tokens"]["refresh_token"], "new-tok")
+
+            # 3. Different account_id does NOT overwrite switched account.
+            (iso / "auth.json").write_text(
+                json.dumps({
+                    "auth_mode": "chatgpt",
+                    "last_refresh": "2026-12-25T00:00:00Z",
+                    "tokens": {"account_id": "acc-OTHER", "refresh_token": "other-tok"},
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(cr._reconcile_rotated_auth(iso, u_dir, sync_lock_path=sync_lock))
+            self.assertEqual(json.loads((u_dir / "auth.json").read_text(encoding="utf-8"))["tokens"]["refresh_token"], "new-tok")
+
+    def test_v240_custom_env_key_provider_auth_redaction_and_doctor(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            user = base / "user_codex"
+            home = base / "isolated"
+            fake_home = base / "fake_home"
+            user.mkdir()
+            home.mkdir()
+            fake_home.mkdir()
+            (user / "config.toml").write_text(
+                'model_provider = "custom_proxy"\n'
+                "[model_providers.custom_proxy]\n"
+                'name = "CustomProxy"\n'
+                'base_url = "http://127.0.0.1:8080/v1"\n'
+                'wire_api = "responses"\n'
+                "env_key = 'TEST_COUNCIL_PROXY_KEY'\n",
+                encoding="utf-8",
+            )
+            auth = user / "auth.json"
+            auth.write_text('{"tokens":{}}', encoding="utf-8")
+            link = home / "auth.json"
+            link.symlink_to(auth)
+
+            # Static shell profile resolution (rejects dynamic syntax, accepts static export).
+            (fake_home / ".bashrc").write_text(
+                'export TEST_COUNCIL_DYN="$(cat /etc/passwd)"\n'
+                "export TEST_COUNCIL_PROXY_KEY='opaque-profile-secret-xyz'\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TEST_COUNCIL_PROXY_KEY", None)
+                os.environ.pop("TEST_COUNCIL_DYN", None)
+                self.assertEqual(cr.resolve_provider_env_value("TEST_COUNCIL_DYN", home_dir=fake_home), "")
+                self.assertEqual(
+                    cr.resolve_provider_env_value("TEST_COUNCIL_PROXY_KEY", home_dir=fake_home),
+                    "opaque-profile-secret-xyz",
+                )
+
+            # Isolated home omits auth.json symlink when env_key is configured & writes apps = false.
+            prov_env: Dict[str, str] = {}
+            with mock.patch.dict(os.environ, {"TEST_COUNCIL_PROXY_KEY": "opaque-secret-val"}):
+                cr.prepare_isolated_codex_home(
+                    "gpt-6.3-astra", home_dir=home, user_codex_dir=user, provider_env_out=prov_env
+                )
+                self.assertEqual(prov_env, {"TEST_COUNCIL_PROXY_KEY": "opaque-secret-val"})
+                self.assertFalse(link.is_symlink())
+                self.assertFalse(link.exists())
+                cfg_txt = (home / "config.toml").read_text(encoding="utf-8")
+                self.assertIn("apps = false", cfg_txt)
+                self.assertNotIn("opaque-secret-val", cfg_txt)
+
+                # Unexpected regular auth.json in isolated home fails closed.
+                link.write_text("{}", encoding="utf-8")
+                with self.assertRaisesRegex(OSError, "left untouched"):
+                    cr.prepare_isolated_codex_home("gpt-6.3-astra", home_dir=home, user_codex_dir=user)
+                link.unlink()
+
+            # Missing env_key fails fast.
+            with mock.patch.dict(os.environ, {"TEST_COUNCIL_PROXY_KEY": ""}):
+                with self.assertRaisesRegex(OSError, "requires TEST_COUNCIL_PROXY_KEY"):
+                    cr.prepare_isolated_codex_home("gpt-6.3-astra", home_dir=home, user_codex_dir=user)
+
+            # Pre-parse opaque provider secret redaction (including codex_last.txt on disk + parsed JSON).
+            opaque = "synthetic-opaque-provider-secret-999"
+            rd = base / "run_redact"
+            rd.mkdir()
+            (rd / "config.toml").write_text(
+                'model_provider = "custom_proxy"\n[model_providers.custom_proxy]\nenv_key = "TEST_COUNCIL_PROXY_KEY"\n',
+                encoding="utf-8",
+            )
+            out_file = rd / "codex_last.txt"
+            leaked_json = json.dumps({
+                "verdict": "ship_after_fixes",
+                "summary": f"echoed {opaque}",
+                "simplicity_counterfactual": "none",
+                "findings": [],
+                "residual_risks": [],
+                "checked_scope": [],
+            })
+            out_file.write_text(leaked_json, encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TEST_COUNCIL_PROXY_KEY": opaque}), \
+                 mock.patch.object(cr, "resolve_binary", return_value="codex"), \
+                 mock.patch.object(cr, "prepare_isolated_codex_home", return_value=rd), \
+                 mock.patch.object(cr, "run_subprocess_pg", return_value=(0, "", "", False)):
+                res = cr.run_codex_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertTrue(res["ok"])
+            self.assertNotIn(opaque, json.dumps(res))
+            self.assertNotIn(opaque, out_file.read_text(encoding="utf-8"))
+            self.assertIn("[REDACTED]", res["parsed"]["summary"])
+
+            # Terminal turn.failed preferred over noisy stderr + redacted.
+            fail_evt = json.dumps({"type": "turn.failed", "error": {"message": f"HTTP 403 bad key {opaque}"}})
+            with mock.patch.dict(os.environ, {"TEST_COUNCIL_PROXY_KEY": opaque}), \
+                 mock.patch.object(cr, "resolve_binary", return_value="codex"), \
+                 mock.patch.object(cr, "prepare_isolated_codex_home", return_value=rd), \
+                 mock.patch.object(cr, "run_subprocess_pg", return_value=(1, fail_evt, "noisy warning", False)):
+                res_err = cr.run_codex_backend("p", rd, None, rd, 60)
+            self.assertFalse(res_err["ok"])
+            self.assertIn("HTTP 403", res_err["error"])
+            self.assertNotIn("noisy warning", res_err["error"])
+            self.assertNotIn(opaque, res_err["error"])
+
+            # cmd_doctor reports provider_env_key auth mode and respects key presence.
+            def fake_sub(cmd, **_kw):
+                if cmd[0] == "/fake/codex":
+                    return subprocess.CompletedProcess(cmd, 0, "codex-cli 0.179.0\n", "")
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    "claude-opus-5-5-high\nclaude-opus-5-5-medium\ngemini-4-neon-xhigh\n"
+                    "gemini-4-carbon-high\ngemini-4-neon-medium\ngemini-helium-low\ngemini-helium-medium\n",
+                    "",
+                )
+
+            ns = cr.build_parser().parse_args(["doctor"])
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"TEST_COUNCIL_PROXY_KEY": opaque}), \
+                 mock.patch.object(cr, "LOCKS_DIR", base / "doc_locks"), \
+                 mock.patch.object(cr, "LOCK_FILE_PATH", base / "doc_active.lock"), \
+                 mock.patch.object(cr, "extract_user_codex_provider", return_value=("custom_proxy", {"env_key": '"TEST_COUNCIL_PROXY_KEY"'})), \
+                 mock.patch.object(cr, "resolve_binary", side_effect=lambda n: f"/fake/{n}"), \
+                 mock.patch.object(cr.subprocess, "run", side_effect=fake_sub), \
+                 redirect_stdout(buf):
+                rc = cr.cmd_doctor(ns)
+            doc = json.loads(buf.getvalue())
+            self.assertEqual(rc, 0)
+            self.assertEqual(doc["codex_auth_mode"], "provider_env_key:TEST_COUNCIL_PROXY_KEY")
+            self.assertTrue(doc["codex_env_key_present"])
+            self.assertTrue(doc["codex_ok"])
+
+    def test_v240_prune_old_runs_concurrency_active_slots_and_session_tombstone(self) -> None:
+        import fcntl as _fcntl
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            tmp_runs = base / "runs"
+            locks_dir = base / "locks"
+            barrier = base / "active.lock"
+            sessions = base / "codex-sessions"
+            tmp_runs.mkdir()
+
+            old_ts = time.time() - 15 * 86400
+            active_rd = tmp_runs / "adversarial-council-plan-check-20261101-000001-aaaaaaaa"
+            expired_rd = tmp_runs / "adversarial-council-plan-check-20261101-000002-bbbbbbbb"
+            for d in (active_rd, expired_rd):
+                d.mkdir()
+                (d / "summary.json").write_text("{}", encoding="utf-8")
+                os.utime(str(d), (old_ts, old_ts))
+
+            active_sess = sessions / "session-20261101-000001-11111111"
+            expired_sess = sessions / "session-20261101-000002-22222222"
+            active_sess.mkdir(parents=True)
+            expired_sess.mkdir(parents=True)
+            os.utime(str(active_sess), (old_ts, old_ts))
+            os.utime(str(expired_sess), (old_ts, old_ts))
+            ptr_exp = cr._record_codex_thread_session("tid-exp", expired_sess, sessions)
+            # Backdate pointer last_used_at so expired_sess is eligible.
+            ptr_data = json.loads(ptr_exp.read_text(encoding="utf-8"))
+            ptr_data["last_used_at"] = "2026-11-01T00:00:02+00:00"
+            ptr_exp.write_text(json.dumps(ptr_data), encoding="utf-8")
+
+            # Live child holds slot referencing active_rd and active_sess.
+            p_hold = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="codex-turn", repo=str(base), max_concurrent=3,
+                run_dir=str(active_rd), session_home=str(active_sess),
+            )
+            try:
+                self.assertTrue(json.loads(p_hold.stdout.readline())["acquired"])
+                res = cr.prune_old_runs(
+                    base_dir=tmp_runs, max_age_days=7, keep_newest=0,
+                    locks_dir=locks_dir, codex_sessions_dir=sessions,
+                )
+                self.assertEqual(res["deleted"], 1)
+                self.assertEqual(res["sessions_deleted"], 1)
+                self.assertTrue(active_rd.is_dir())
+                self.assertFalse(expired_rd.exists())
+                self.assertTrue(active_sess.is_dir())
+                self.assertFalse(expired_sess.exists())
+                self.assertFalse(ptr_exp.exists())
+
+                # Busy prune.lock returns skipped_busy=1 cleanly.
+                pfd = os.open(str(locks_dir / "prune.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    _fcntl.flock(pfd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    res_busy = cr.prune_old_runs(
+                        base_dir=tmp_runs, max_age_days=7, keep_newest=0,
+                        locks_dir=locks_dir, codex_sessions_dir=sessions,
+                    )
+                    self.assertEqual(res_busy.get("skipped_busy"), 1)
+                    self.assertEqual(res_busy.get("errors"), 0)
+                finally:
+                    _fcntl.flock(pfd, _fcntl.LOCK_UN)
+                    os.close(pfd)
+            finally:
+                self._release_holder(p_hold)
+
+            # Symlinked prune.lock returns skipped_unsafe_lock=1 without touching target.
+            sym_locks = base / "sym_locks"
+            sym_locks.mkdir()
+            target_f = base / "keep.txt"
+            target_f.write_text("safe", encoding="utf-8")
+            os.symlink(str(target_f), str(sym_locks / "prune.lock"))
+            res_sym = cr.prune_old_runs(base_dir=tmp_runs, locks_dir=sym_locks, codex_sessions_dir=sessions)
+            self.assertEqual(res_sym.get("skipped_unsafe_lock"), 1)
+            self.assertEqual(res_sym.get("errors"), 1)
+            self.assertEqual(target_f.read_text(encoding="utf-8"), "safe")
+
+    def test_v240_symlink_attacks_exit_2_and_doctor_mixed_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            decoy = base / "decoy.txt"
+            decoy.write_text("untouched", encoding="utf-8")
+            decoy_dir = base / "decoy_dir"
+            decoy_dir.mkdir()
+
+            # 1. Symlinked active.lock -> exit 2.
+            b1 = base / "c1" / "active.lock"
+            b1.parent.mkdir()
+            os.symlink(str(decoy), str(b1))
+            with self.assertRaises(SystemExit) as ctx1:
+                cr.acquire_run_lease("plan-check", locks_dir=b1.parent / "locks", barrier_path=b1)
+            self.assertEqual(ctx1.exception.code, 2)
+
+            # 2. Symlinked locks/ directory -> exit 2.
+            c2 = base / "c2"
+            c2.mkdir()
+            os.symlink(str(decoy_dir), str(c2 / "locks"))
+            with self.assertRaises(SystemExit) as ctx2:
+                cr.acquire_run_lease("plan-check", locks_dir=c2 / "locks", barrier_path=c2 / "active.lock")
+            self.assertEqual(ctx2.exception.code, 2)
+
+            # 3. Symlinked slot-0.lock -> exit 2.
+            c3 = base / "c3"
+            (c3 / "locks").mkdir(parents=True)
+            os.symlink(str(decoy), str(c3 / "locks" / "slot-0.lock"))
+            with self.assertRaises(SystemExit) as ctx3:
+                cr.acquire_run_lease("plan-check", locks_dir=c3 / "locks", barrier_path=c3 / "active.lock")
+            self.assertEqual(ctx3.exception.code, 2)
+            self.assertEqual(decoy.read_text(encoding="utf-8"), "untouched")
+
+            # 4. Mixed-limit pool probe: slots 1, 2, 3 held (slot 0 free) -> max_concurrent=3 has eligible slot 0 free => lock_busy=False!
+            c4 = base / "c4"
+            l4 = c4 / "locks"
+            b4 = c4 / "active.lock"
+            s4 = c4 / "sessions"
+            holders = []
+            try:
+                for _ in range(4):
+                    p = self._spawn_lease_holder(
+                        locks_dir=l4, barrier_path=b4, sessions_dir=s4,
+                        mode="plan-check", repo=str(base), max_concurrent=4,
+                    )
+                    self.assertTrue(json.loads(p.stdout.readline())["acquired"])
+                    holders.append(p)
+                # All 4 slots held -> lock_busy=True for max_concurrent=3.
+                pool_full = cr.probe_lock_pool(max_concurrent=3, locks_dir=l4, barrier_path=b4)
+                self.assertEqual(pool_full["active_slots"], 4)
+                self.assertTrue(pool_full["lock_busy"])
+
+                # Release slot 0 -> slots 1,2,3 still held (active_slots=3), but eligible slot 0 is free => lock_busy=False!
+                self._release_holder(holders[0])
+                pool_mixed = cr.probe_lock_pool(max_concurrent=3, locks_dir=l4, barrier_path=b4)
+                self.assertEqual(pool_mixed["active_slots"], 3)
+                self.assertEqual(pool_mixed["eligible_active_slots"], 2)
+                self.assertFalse(pool_mixed["lock_busy"])
+            finally:
+                for p in holders:
+                    self._release_holder(p)
+
+    def test_v240_install_sh_barrier_fails_closed_on_active_runner(self) -> None:
+        install_sh = SCRIPT_DIR.parent / "install.sh"
+        if not install_sh.is_file():
+            self.skipTest("install.sh not present in staged layout")
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "home"
+            alt_cache = Path(td) / "alt_cache"
+            target_dir = fake_home / ".gemini" / "config" / "plugins" / "adversarial-council"
+            target_dir.mkdir(parents=True)
+            (target_dir / "marker.txt").write_text("keep", encoding="utf-8")
+            locks_dir = fake_home / ".cache" / "adversarial-council" / "locks"
+            barrier = fake_home / ".cache" / "adversarial-council" / "active.lock"
+            sessions = fake_home / ".cache" / "adversarial-council" / "codex-sessions"
+
+            p_hold = self._spawn_lease_holder(
+                locks_dir=locks_dir, barrier_path=barrier, sessions_dir=sessions,
+                mode="plan-check", repo=str(fake_home), max_concurrent=3,
+            )
+            try:
+                self.assertTrue(json.loads(p_hold.stdout.readline())["acquired"])
+                env = dict(os.environ)
+                env["HOME"] = str(fake_home)
+                env["ADVERSARIAL_COUNCIL_CACHE_DIR"] = str(alt_cache)
+                proc = subprocess.run(
+                    ["bash", str(install_sh), "--uninstall", "--target", str(target_dir)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 3, proc.stderr)
+                self.assertIn("refusing swap", proc.stderr)
+                self.assertTrue((target_dir / "marker.txt").is_file())
+            finally:
+                self._release_holder(p_hold)
 
 
 if __name__ == "__main__":
