@@ -65,5 +65,5 @@ Stress-test an implementation plan, RFC, spec, architecture/methodology document
    - Overall verdict (`safe_to_ship` / `ship_after_fixes` / `do_not_ship`), counts (`P0`–`P3`), and any `Verdict basis` note for lone-only `do_not_ship`.
    - Note explicitly if `partial: true`, `QUOTA_EXHAUSTED`, or `verdict: "error"` (0 succeeded).
    - Group findings from most to least severe, tagging each as `[Codex + Opus + Gemini]`, `[Codex + Opus]`, `[только Codex]`, etc., with exact location, concrete failure scenario, and suggested fix.
-   - Include a short **Simplicity / YAGNI** section from the reviewers' `simplicity_counterfactual` notes.
+   - Include a short **Simplicity / YAGNI** section from the reviewers' `simplicity_counterfactual` notes distinguishing `cut/defer now` vs `keep as-is` (always read `simplicity_counterfactual`, since Codex rarely tags findings with `category="yagni"`).
    - Link the raw report path (`<run_dir>/report.md`). Do not edit any files.

@@ -52,5 +52,5 @@ Run a fast, defect-first, strictly **read-only** code review of **git code/confi
    - Verdict (`safe_to_ship` / `ship_after_fixes` / `do_not_ship`), severity counts (`P0`–`P3`), and any `Verdict basis` note.
    - Mention any `mechanical_warnings`, `truncated: true`, `QUOTA_EXHAUSTED`, or `partial: true` degradation.
    - List findings from most to least severe, tagged `[Codex + Opus + Gemini]`, `[Codex + Opus]`, or `[только Codex]` / `[только Opus]` / `[только Gemini]`, citing `path:line`, concrete failure scenario, verified evidence, and suggested fix.
-   - Include a brief **Simplicity / YAGNI** note.
+   - Include a brief **Simplicity / YAGNI** note focusing on DRY/AHA duplication, dead pass-through layers, or unrequested diff scope creep with `path:line` evidence.
    - Include the path to `<run_dir>/report.md`. Never edit files.

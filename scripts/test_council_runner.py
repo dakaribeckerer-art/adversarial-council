@@ -927,13 +927,11 @@ class TestV2Upgrades(unittest.TestCase):
             p = Path(td) / "summary.json"
             cr._atomic_write_json(p, {"ok": True})
             self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"ok": True})
-            with mock.patch.object(cr, "Path", wraps=Path) as _:
+            with mock.patch.object(cr, "Path", side_effect=lambda arg: Path(td) if arg == "/tmp" else Path(arg)):
                 rd = cr.create_run_dir("plan-check")
-                try:
-                    mode = os.stat(str(rd)).st_mode & 0o777
-                    self.assertEqual(mode, 0o700)
-                finally:
-                    rd.rmdir()
+                self.assertEqual(rd.parent, Path(td))
+                mode = os.stat(str(rd)).st_mode & 0o777
+                self.assertEqual(mode, 0o700)
 
     def test_rules_templates_are_manual_only(self) -> None:
         templates_dir = SCRIPT_DIR.parent / "templates"
@@ -1049,6 +1047,8 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
         p_on = cr.build_plan_check_prompt("Plan body", "", "", Path("/tmp"), recheck=True)
         self.assertNotIn("Recheck Mode (Pass 2 Convergence)", p_off)
         self.assertIn("Recheck Mode (Pass 2 Convergence)", p_on)
+        self.assertIn("verify concrete consumers or evidence", p_off)
+        self.assertIn("No new complexity introduced in revision.", p_on)
 
         git_ctx = {
             "target": "uncommitted",
@@ -1062,6 +1062,15 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
         c_on = cr.build_code_review_prompt(git_ctx, "", "", Path("/tmp"), recheck=True)
         self.assertNotIn("Recheck Mode (Pass 2 Convergence)", c_off)
         self.assertIn("Recheck Mode (Pass 2 Convergence)", c_on)
+        self.assertIn("DRY/AHA", c_off)
+        self.assertIn("No new complexity introduced in revision.", c_on)
+
+        f_off = cr.build_final_review_prompt(git_ctx, "", "## Checks\nOK", "", "", Path("/tmp"), recheck=False)
+        f_on = cr.build_final_review_prompt(git_ctx, "", "## Checks\nOK", "", "", Path("/tmp"), recheck=True)
+        self.assertNotIn("Recheck Mode (Pass 2 Convergence)", f_off)
+        self.assertIn("Recheck Mode (Pass 2 Convergence)", f_on)
+        self.assertIn("DRY/AHA", f_off)
+        self.assertIn("No new complexity introduced in revision.", f_on)
 
     def test_render_report_marks_lone_only_do_not_ship_verdict_basis(self) -> None:
         # 2 unrelated lone P1s across 2 backends -> do_not_ship with 0 P0 and 0 consensus P1.
@@ -2720,8 +2729,12 @@ class TestZeroExecutedAndWorktreeSnapshot(unittest.TestCase):
                 "--no-semantic-merge",
                 "--no-prune",
             ])
+            fr_run_dir = Path(td) / "fr_snap_test"
+            fr_run_dir.mkdir(mode=0o700)
             out_buf = io.StringIO()
-            with mock.patch.object(frc, "collect_final_review_evidence", side_effect=_mutating_checks), mock.patch.object(
+            with mock.patch.object(cr, "create_run_dir", return_value=fr_run_dir), mock.patch.object(
+                frc, "collect_final_review_evidence", side_effect=_mutating_checks
+            ), mock.patch.object(
                 cr, "run_backends_parallel", return_value=fake_backend_res
             ), contextlib.redirect_stdout(out_buf):
                 rc_fr = cr.cmd_final_review(fr_args)

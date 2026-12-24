@@ -60,5 +60,5 @@ Run a **blind 3-vendor parallel council** across OpenAI (**Codex**), Anthropic (
      - **2/3 (Majority)**
      - **1/3 (Lone)** — clearly split into *Confirmed by cross-exam*, *Filtered/refuted as hallucination*, and *Needs human check*.
 4. **Save full artifact & reply briefly**:
-   - Write the complete council protocol (raw per-vendor verdict summary, consensus table, Stage 2 cross-exam rationale, Simplicity/YAGNI synthesis, concrete fix checklist, and link to `<run_dir>/report.md`) to `<Artifact Directory>/blind-council-<slug>.md` (`UserFacing: true`, `RequestFeedback: false`).
+   - Write the complete council protocol (raw per-vendor verdict summary, consensus table, Stage 2 cross-exam rationale, Simplicity/YAGNI (plan) or DRY/consolidation (diff) synthesis, concrete fix checklist, and link to `<run_dir>/report.md`) to `<Artifact Directory>/blind-council-<slug>.md` (`UserFacing: true`, `RequestFeedback: false`).
    - Post a concise verdict in chat (matching the user's language) pointing to the artifact, flagging any `QUOTA_EXHAUSTED` / `partial` degradation, and calling out any decisions needing user input.

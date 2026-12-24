@@ -227,6 +227,26 @@ RECHECK_DIRECTIVE_BLOCK = (
     "and `verdict: \"safe_to_ship\"`.\n"
 )
 
+_PLAN_SIMPLICITY_LINE = (
+    "You MUST provide a substantive `simplicity_counterfactual`: note whether the proposal "
+    "is over-engineered, verify concrete consumers or evidence for any proposed new layer, "
+    "mechanism, rule, or scope addition, and name what to cut/defer now (or state concisely "
+    "if already minimal — do not invent cuts).\n"
+)
+_PLAN_RECHECK_SIMPLICITY_LINE = (
+    "Keep `simplicity_counterfactual` concise for Pass 2: report only new unnecessary "
+    "complexity introduced by the revision; otherwise write \"No new complexity introduced in revision.\"\n"
+)
+_POST_CODE_SIMPLICITY_LINE = (
+    "- Fill `simplicity_counterfactual` with concrete duplication/consolidation opportunities "
+    "(DRY/AHA), dead pass-through layers, or unrequested scope added by this diff "
+    "(cite `path:line`; or state concisely if none).\n\n"
+)
+_POST_CODE_RECHECK_SIMPLICITY_LINE = (
+    "- Keep `simplicity_counterfactual` concise for Pass 2: report only new duplication or "
+    "unnecessary complexity introduced by the revision; otherwise write \"No new complexity introduced in revision.\"\n\n"
+)
+
 CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 LINE_SUFFIX_RE = re.compile(r"(?:#L\d+(?:-L\d+)?|:(?:~)?\d+(?:[-,:~]\d+)*)$")
@@ -3132,8 +3152,7 @@ def build_plan_check_prompt(
         "- P1: serious defect or missing safeguard that should block execution until fixed.\n"
         "- P2: ordinary flaw, edge case, or operational gap worth fixing before or during execution.\n"
         "- P3: low-impact improvement or minor gap.\n\n"
-        "You MUST provide a substantive `simplicity_counterfactual`: explain whether the plan "
-        "is over-engineered and what simpler alternative would achieve the same goal.\n"
+        f"{_PLAN_RECHECK_SIMPLICITY_LINE if recheck else _PLAN_SIMPLICITY_LINE}"
         "Return ONLY valid JSON matching the required schema.\n"
         f"{recheck_block}"
         f"{focus_block}"
@@ -3197,8 +3216,7 @@ def build_code_review_prompt(
         "- Cite exact `path:line` evidence you actually read.\n"
         "- Do NOT invent findings to fill the output; if nothing qualifies, return `findings: []` "
         "and `verdict: \"safe_to_ship\"`.\n"
-        "- Fill `simplicity_counterfactual` with any over-engineering or pass-through layers "
-        "that could be simplified.\n\n"
+        f"{_POST_CODE_RECHECK_SIMPLICITY_LINE if recheck else _POST_CODE_SIMPLICITY_LINE}"
         "Severity definitions:\n"
         "- P0: release blocker, data loss, outage, or critical vulnerability.\n"
         "- P1: urgent defect or regression that should be fixed before shipping.\n"
@@ -3275,7 +3293,7 @@ def build_final_review_prompt(
         "- Consolidate symptoms of the same root cause into one finding and cite exact `path:line` evidence you actually read.\n"
         "- P0/P1 findings REQUIRE a concrete, verified failure path backed by code, test output, or log evidence — NEVER guess unread file contents.\n"
         "- Do NOT invent findings; if checks are green and nothing qualifies, return `findings: []` and `verdict: \"safe_to_ship\"`.\n"
-        "- Fill `simplicity_counterfactual` briefly with any over-engineering worth removing.\n\n"
+        f"{_POST_CODE_RECHECK_SIMPLICITY_LINE if recheck else _POST_CODE_SIMPLICITY_LINE}"
         "Severity definitions:\n"
         "- P0: release blocker, failing core path/data loss, or glaring critical vulnerability.\n"
         "- P1: serious logic bug, inconsistency, hallucination, or failing test that should block shipping.\n"

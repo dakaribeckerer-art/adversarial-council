@@ -115,5 +115,5 @@ python3 ~/.gemini/config/plugins/adversarial-council/scripts/council_runner.py f
    - **Галлюцинации, заглушки и слабые тесты** (`hallucination`).
    - **Ошибки линта, логи и мелкие баги** (`lint_or_typing`, `test_or_log_issue`, `minor_bug`).
    - **Очевидные проблемы безопасности** (`security` — только если реально нашлись).
-   - **Simplicity / YAGNI** + ссылки на `<run_dir>/report.md` и `<run_dir>/checks.json`.
+   - **Simplicity / YAGNI** (фокус на дублировании/консолидации DRY/AHA, пустых pass-through слоях и лишнем скоупе в диффе с `path:line`) + ссылки на `<run_dir>/report.md` и `<run_dir>/checks.json`.
    - Never edit repository files during `/final-review`.
