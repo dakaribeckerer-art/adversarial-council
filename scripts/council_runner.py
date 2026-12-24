@@ -79,6 +79,35 @@ COLLECTOR_MODEL = "gemini-helium-medium"
 STAGE2_GEMINI_MODEL = "gemini-4-neon-medium"
 STAGE2_OPUS_MODEL = "claude-opus-5-5-medium"
 OPUS_AGY_MODELS: Tuple[str, ...] = (BACKEND_MODELS["opus"], STAGE2_OPUS_MODEL)
+DEFAULT_OPUS_PROVIDER = "agy"
+VALID_OPUS_PROVIDERS: Tuple[str, ...] = ("agy", "claude-cli")
+DEFAULT_CLAUDE_MODEL = "opus"
+DEFAULT_CLAUDE_EFFORT = "high"
+STAGE2_CLAUDE_EFFORT = "medium"
+VALID_CLAUDE_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_REQUIRED_FLAGS: Tuple[str, ...] = (
+    "--safe-mode",
+    "--restricted",
+    "--strict-mcp-config",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--permission-mode",
+    "--permission-prompts",
+    "--tools",
+    "--json-schema",
+    "--effort",
+)
+CLAUDE_QUOTA_ERROR_RE = re.compile(
+    r"(?:"
+    r"you['’]?ve\s+hit\s+your\s+(?:\w+\s+)?limit"
+    r"|hit\s+your\s+(?:5[- ]?hour|weekly|session|usage)\s+limit"
+    r"|you['’]?ve\s+reached\s+your\s+(?:\w+\s+)?limit"
+    r"|out\s+of\s+extra\s+usage"
+    r"|\brate_limit_error\b"
+    r"|\boverloaded_error\b"
+    r")",
+    re.IGNORECASE,
+)
 MAX_SCANNER_DIFF_BYTES = 2_000_000
 ADAPTIVE_U3_THRESHOLD_BYTES = 60_000
 
@@ -297,6 +326,73 @@ def resolve_max_concurrent(
     if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val >= 1:
         return min(cfg_val, MAX_CONCURRENT_LIMIT)
     return DEFAULT_MAX_CONCURRENT
+
+
+def resolve_opus_provider(
+    raw_value: Optional[str] = None,
+    config_path: Optional[Path] = None,
+) -> str:
+    """Resolve Opus backend provider (CLI > env > host_config.json > 'agy'); fail fast on invalid value."""
+    if raw_value is not None and str(raw_value).strip():
+        cand = str(raw_value).strip().lower()
+        if cand not in VALID_OPUS_PROVIDERS:
+            raise ValueError(
+                f"Invalid --opus-provider value: {raw_value!r}. Allowed: {', '.join(VALID_OPUS_PROVIDERS)}"
+            )
+        return cand
+    env_raw = os.environ.get("ADVERSARIAL_COUNCIL_OPUS_PROVIDER")
+    if env_raw is not None and env_raw.strip():
+        cand = env_raw.strip().lower()
+        if cand not in VALID_OPUS_PROVIDERS:
+            raise ValueError(
+                f"Invalid ADVERSARIAL_COUNCIL_OPUS_PROVIDER value: {env_raw!r}. "
+                f"Allowed: {', '.join(VALID_OPUS_PROVIDERS)}"
+            )
+        return cand
+    cfg = load_host_config(config_path)
+    if "opus_provider" in cfg and cfg["opus_provider"] is not None:
+        cfg_raw = str(cfg["opus_provider"]).strip()
+        if cfg_raw:
+            cand = cfg_raw.lower()
+            if cand not in VALID_OPUS_PROVIDERS:
+                raise ValueError(
+                    f"Invalid host_config.json opus_provider value: {cfg['opus_provider']!r}. "
+                    f"Allowed: {', '.join(VALID_OPUS_PROVIDERS)}"
+                )
+            return cand
+    return DEFAULT_OPUS_PROVIDER
+
+
+def resolve_claude_model(raw_model: Optional[str] = None) -> str:
+    if raw_model is not None and str(raw_model).strip():
+        return str(raw_model).strip()
+    env_val = (os.environ.get("ADVERSARIAL_COUNCIL_CLAUDE_MODEL") or "").strip()
+    return env_val or DEFAULT_CLAUDE_MODEL
+
+
+def resolve_claude_effort(raw_effort: Optional[str] = None) -> str:
+    if raw_effort is not None and str(raw_effort).strip():
+        cand = str(raw_effort).strip().lower()
+        if cand not in VALID_CLAUDE_EFFORTS:
+            raise ValueError(
+                f"Invalid --claude-effort value: {raw_effort!r}. Allowed: {', '.join(VALID_CLAUDE_EFFORTS)}"
+            )
+        return cand
+    env_val = os.environ.get("ADVERSARIAL_COUNCIL_CLAUDE_EFFORT")
+    if env_val is not None and env_val.strip():
+        cand = env_val.strip().lower()
+        if cand not in VALID_CLAUDE_EFFORTS:
+            raise ValueError(
+                f"Invalid ADVERSARIAL_COUNCIL_CLAUDE_EFFORT value: {env_val!r}. "
+                f"Allowed: {', '.join(VALID_CLAUDE_EFFORTS)}"
+            )
+        return cand
+    return DEFAULT_CLAUDE_EFFORT
+
+
+def claude_allow_api_key() -> bool:
+    val = (os.environ.get("ADVERSARIAL_COUNCIL_CLAUDE_ALLOW_API_KEY") or "").strip().lower()
+    return val in ("1", "true", "yes")
 
 
 def resolve_gemini_model(mode: str, raw_model: Optional[str]) -> str:
@@ -3238,6 +3334,10 @@ def _validate_schema_node(value: Any, schema: Dict[str, Any], path: str) -> Opti
             if req not in value:
                 return f"{path}: missing required field '{req}'"
         props = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            extra_keys = [k for k in value.keys() if k not in props]
+            if extra_keys:
+                return f"{path}: unexpected field(s) not allowed by schema: {', '.join(sorted(str(k) for k in extra_keys))}"
         for k, sub in props.items():
             if k in value and isinstance(sub, dict):
                 err = _validate_schema_node(value[k], sub, f"{path}.{k}")
@@ -3879,6 +3979,7 @@ def run_agy_backend(
 
     return {
         "backend": backend_name,
+        "provider": "agy",
         "model": model_id,
         "ok": ok,
         "status": final_status,
@@ -3887,6 +3988,417 @@ def run_agy_backend(
         "parsed": parsed,
         "raw_text": response_text,
         "usage": usage,
+        "error": error,
+    }
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        iv = int(val)
+        return iv if iv > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _redact_recursive(obj: Any, extra_secret: str = "") -> Any:
+    if isinstance(obj, str):
+        text = obj.replace(extra_secret, "[REDACTED]") if extra_secret else obj
+        return frc.redact_secrets(text)
+    if isinstance(obj, list):
+        return [_redact_recursive(item, extra_secret) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_recursive(v, extra_secret) for k, v in obj.items()}
+    return obj
+
+
+def _claude_child_env() -> Tuple[Dict[str, str], str]:
+    """Build isolated child env for local Claude Code CLI (preserves OAuth, strips ambient API key unless opted in)."""
+    env = child_env()
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    secret_to_mask = ""
+    if claude_allow_api_key():
+        secret_to_mask = (env.get("ANTHROPIC_API_KEY") or "").strip()
+    else:
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("ANTHROPIC_BASE_URL", None)
+    return env, secret_to_mask
+
+
+def probe_claude_cli(claude_bin: Optional[str]) -> Dict[str, Any]:
+    """Run a single sanitized, non-billable probe of local Claude Code CLI capabilities and auth (zero PII)."""
+    api_key_present = bool((os.environ.get("ANTHROPIC_API_KEY") or "").strip())
+    allow_api_key = claude_allow_api_key()
+    out: Dict[str, Any] = {
+        "claude_version": None,
+        "claude_flags_ok": False,
+        "claude_missing_flags": list(CLAUDE_REQUIRED_FLAGS),
+        "claude_logged_in": False,
+        "claude_auth_method": None,
+        "claude_api_provider": None,
+        "claude_subscription_type": None,
+        "claude_api_key_env_present": api_key_present,
+        "claude_allow_api_key": allow_api_key,
+        "claude_ok": False,
+    }
+    if not claude_bin:
+        return out
+    env, _ = _claude_child_env()
+    try:
+        v = subprocess.run([claude_bin, "--version"], capture_output=True, text=True, env=env, timeout=15)
+        out["claude_version"] = (v.stdout or v.stderr).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return out
+    try:
+        hp = subprocess.run([claude_bin, "--help"], capture_output=True, text=True, env=env, timeout=15)
+        help_txt = (hp.stdout or "") + "\n" + (hp.stderr or "")
+        missing = [fl for fl in CLAUDE_REQUIRED_FLAGS if fl not in help_txt]
+        out["claude_missing_flags"] = missing
+        out["claude_flags_ok"] = (hp.returncode == 0) and (len(missing) == 0)
+    except (OSError, subprocess.SubprocessError):
+        out["claude_flags_ok"] = False
+
+    try:
+        ap = subprocess.run([claude_bin, "auth", "status"], capture_output=True, text=True, env=env, timeout=15)
+        parsed = parse_json_payload(ap.stdout or "")
+        if isinstance(parsed, dict):
+            out["claude_logged_in"] = bool(parsed.get("loggedIn"))
+            out["claude_auth_method"] = str(parsed["authMethod"]) if parsed.get("authMethod") is not None else None
+            out["claude_api_provider"] = str(parsed["apiProvider"]) if parsed.get("apiProvider") is not None else None
+            sub = parsed.get("subscriptionType") or parsed.get("planTier")
+            out["claude_subscription_type"] = str(sub) if sub is not None else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    auth_ok = bool(out["claude_logged_in"] or (allow_api_key and api_key_present))
+    out["claude_ok"] = bool(out["claude_flags_ok"] and auth_ok)
+    return out
+
+
+def build_claude_command(
+    schema_path: Optional[Path],
+    *,
+    claude_model: str = DEFAULT_CLAUDE_MODEL,
+    claude_effort: str = DEFAULT_CLAUDE_EFFORT,
+    claude_bin: str = "claude",
+) -> List[str]:
+    """Build strictly read-only, isolated `claude -p` command preserving OAuth/Keychain auth."""
+    clean_effort = resolve_claude_effort(claude_effort)
+    cmd: List[str] = [
+        claude_bin,
+        "-p",
+        "--safe-mode",
+        "--restricted",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--permission-mode",
+        "plan",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "Read,Glob,Grep",
+        "--model",
+        claude_model or DEFAULT_CLAUDE_MODEL,
+        "--effort",
+        clean_effort,
+        "--output-format",
+        "json",
+    ]
+    if schema_path is not None:
+        raw_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        compact_schema = json.dumps(raw_schema, separators=(",", ":"), ensure_ascii=False)
+        cmd.extend(["--json-schema", compact_schema])
+    return cmd
+
+
+def parse_claude_envelope(
+    stdout: str,
+    *,
+    requested_model: str = DEFAULT_CLAUDE_MODEL,
+) -> Dict[str, Any]:
+    """Parse `claude -p --output-format json` envelope defensively into a structured dict."""
+    envelope = parse_json_payload(stdout)
+    if not isinstance(envelope, dict):
+        fallback_parsed = parse_json_payload(stdout)
+        return {
+            "envelope": None,
+            "parsed": fallback_parsed,
+            "raw_text": (stdout or "").strip(),
+            "usage": {},
+            "session_id": None,
+            "is_error": False,
+            "subtype": "",
+            "api_error_status": None,
+            "canonical_model": None,
+        }
+
+    is_error = bool(envelope.get("is_error"))
+    subtype = str(envelope.get("subtype") or "")
+    api_err_raw = envelope.get("api_error_status")
+    api_error_status: Optional[int] = None
+    if isinstance(api_err_raw, int) and not isinstance(api_err_raw, bool):
+        api_error_status = api_err_raw
+    elif isinstance(api_err_raw, str) and api_err_raw.strip().isdigit():
+        api_error_status = int(api_err_raw.strip())
+
+    raw_result = envelope.get("result")
+    raw_text = raw_result if isinstance(raw_result, str) else (
+        json.dumps(raw_result, ensure_ascii=False) if raw_result is not None else ""
+    )
+    structured = envelope.get("structured_output")
+    parsed: Optional[Dict[str, Any]]
+    if isinstance(structured, dict):
+        parsed = structured
+    else:
+        parsed = parse_json_payload(raw_text)
+
+    # Resolve canonical model from modelUsage (prefer matching requested_model, else highest outputTokens).
+    canonical_model: Optional[str] = None
+    model_usage = envelope.get("modelUsage")
+    thinking_from_models = 0
+    if isinstance(model_usage, dict) and model_usage:
+        req_low = (requested_model or "").strip().lower()
+        best_match: Tuple[int, int, str] = (-1, -1, "")
+        for mkey, minfo in model_usage.items():
+            if not isinstance(mkey, str):
+                continue
+            info_dict = minfo if isinstance(minfo, dict) else {}
+            thinking_from_models += _safe_nonneg_int(info_dict.get("thinkingTokens"))
+            canon = str(info_dict.get("canonicalModel") or mkey).strip()
+            out_toks = _safe_nonneg_int(info_dict.get("outputTokens"))
+            match_score = 1 if (req_low and req_low in canon.lower()) else 0
+            cand = (match_score, out_toks, canon)
+            if cand > best_match:
+                best_match = cand
+        if best_match[2]:
+            canonical_model = best_match[2]
+
+    raw_usage = envelope.get("usage")
+    usage: Dict[str, int] = {}
+    if isinstance(raw_usage, dict):
+        inp = _safe_nonneg_int(raw_usage.get("input_tokens"))
+        cache_create = _safe_nonneg_int(raw_usage.get("cache_creation_input_tokens"))
+        cache_read = _safe_nonneg_int(raw_usage.get("cache_read_input_tokens"))
+        out_t = _safe_nonneg_int(raw_usage.get("output_tokens"))
+        out_details = raw_usage.get("output_tokens_details")
+        think_t = (
+            _safe_nonneg_int(out_details.get("thinking_tokens"))
+            if isinstance(out_details, dict)
+            else 0
+        )
+        if think_t == 0 and thinking_from_models > 0:
+            think_t = thinking_from_models
+        usage = {
+            "input_tokens": inp + cache_create,
+            "cache_read_tokens": cache_read,
+            "output_tokens": out_t,
+            "thinking_tokens": think_t,
+        }
+
+    session_id = envelope.get("session_id")
+    return {
+        "envelope": envelope,
+        "parsed": parsed,
+        "raw_text": raw_text.strip(),
+        "usage": usage,
+        "session_id": str(session_id) if session_id else None,
+        "is_error": is_error,
+        "subtype": subtype,
+        "api_error_status": api_error_status,
+        "canonical_model": canonical_model,
+    }
+
+
+def run_claude_backend(
+    prompt: str,
+    repo_dir: Path,
+    schema_path: Optional[Path],
+    run_dir: Path,
+    timeout: int,
+    *,
+    label: str = "opus",
+    claude_model: str = DEFAULT_CLAUDE_MODEL,
+    claude_effort: str = DEFAULT_CLAUDE_EFFORT,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run local Claude Code CLI (`claude -p`) strictly read-only and isolated."""
+    del run_dir
+    t0 = time.monotonic()
+    try:
+        eff_effort = resolve_claude_effort(claude_effort)
+    except ValueError as exc:
+        return {
+            "backend": label,
+            "provider": "claude-cli",
+            "model": claude_model,
+            "requested_model": claude_model,
+            "reasoning_effort": str(claude_effort or ""),
+            "ok": False,
+            "status": "ERROR",
+            "duration_seconds": 0.0,
+            "session_id": None,
+            "parsed": None,
+            "raw_text": "",
+            "usage": {},
+            "error": str(exc),
+        }
+
+    claude_bin = resolve_binary("claude")
+    if not claude_bin:
+        return {
+            "backend": label,
+            "provider": "claude-cli",
+            "model": claude_model,
+            "requested_model": claude_model,
+            "reasoning_effort": eff_effort,
+            "ok": False,
+            "status": "ERROR",
+            "duration_seconds": 0.0,
+            "session_id": None,
+            "parsed": None,
+            "raw_text": "",
+            "usage": {},
+            "error": "claude binary not found",
+        }
+
+    eff_timeout = max(1, timeout)
+    if deadline is not None:
+        eff_timeout = min(timeout, int(deadline - time.monotonic()) - SUBPROCESS_SHUTDOWN_OVERHEAD)
+        if eff_timeout < 1:
+            return {
+                "backend": label,
+                "provider": "claude-cli",
+                "model": claude_model,
+                "requested_model": claude_model,
+                "reasoning_effort": eff_effort,
+                "ok": False,
+                "status": "timeout",
+                "duration_seconds": 0.0,
+                "session_id": None,
+                "parsed": None,
+                "raw_text": "",
+                "usage": {},
+                "error": f"claude ({claude_model}) skipped: total deadline exhausted",
+            }
+
+    claude_env, secret_to_mask = _claude_child_env()
+    try:
+        cmd = build_claude_command(
+            schema_path=schema_path,
+            claude_model=claude_model,
+            claude_effort=eff_effort,
+            claude_bin=claude_bin,
+        )
+        rc, stdout, stderr, timed_out = run_subprocess_pg(
+            cmd,
+            cwd=str(repo_dir.resolve()),
+            env=claude_env,
+            timeout=eff_timeout,
+            stdin_text=prompt,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        err_msg = _redact_recursive(f"failed to launch claude: {exc}", secret_to_mask)
+        return {
+            "backend": label,
+            "provider": "claude-cli",
+            "model": claude_model,
+            "requested_model": claude_model,
+            "reasoning_effort": eff_effort,
+            "ok": False,
+            "status": "ERROR",
+            "duration_seconds": round(time.monotonic() - t0, 2),
+            "session_id": None,
+            "parsed": None,
+            "raw_text": "",
+            "usage": {},
+            "error": err_msg[:1500],
+        }
+
+    if timed_out:
+        return {
+            "backend": label,
+            "provider": "claude-cli",
+            "model": claude_model,
+            "requested_model": claude_model,
+            "reasoning_effort": eff_effort,
+            "ok": False,
+            "status": "timeout",
+            "duration_seconds": round(time.monotonic() - t0, 2),
+            "session_id": None,
+            "parsed": None,
+            "raw_text": "",
+            "usage": {},
+            "error": f"claude ({claude_model}) timed out after {eff_timeout}s",
+        }
+
+    env_info = parse_claude_envelope(stdout, requested_model=claude_model)
+    parsed = env_info["parsed"]
+    raw_text = env_info["raw_text"]
+    is_error = bool(env_info["is_error"])
+    subtype = str(env_info["subtype"] or "")
+    api_err_status = env_info["api_error_status"]
+    resolved_model = env_info["canonical_model"] or claude_model
+
+    ok = (
+        rc == 0
+        and not is_error
+        and subtype == "success"
+        and (parsed is not None if schema_path is not None else bool(raw_text.strip()))
+    )
+    error = ""
+    schema_failed = False
+    if ok and schema_path is not None and parsed is not None:
+        valid, reason = validate_schema_payload(parsed, schema_path)
+        if not valid:
+            ok = False
+            parsed = None
+            schema_failed = True
+            error = f"claude ({resolved_model}) schema validation failed: {reason}"
+
+    if not ok and not error:
+        detail = raw_text or (stderr or "").strip() or (stdout or "").strip()
+        if rc != 0:
+            error = f"claude ({resolved_model}) exited {rc}: {detail}"
+        elif is_error or (subtype and subtype != "success"):
+            error = f"claude ({resolved_model}) failed ({subtype or 'error'}): {detail}"
+        else:
+            error = f"claude ({resolved_model}) returned output that could not be parsed as JSON"
+
+    # Redact secrets across raw_text, parsed strings, and error before persisting/forwarding.
+    raw_text = _redact_recursive(raw_text, secret_to_mask)
+    if parsed is not None:
+        parsed = _redact_recursive(parsed, secret_to_mask)
+    if error:
+        error = _redact_recursive(error, secret_to_mask)
+        if len(error) > 1500:
+            error = error[:1000] + " ... " + error[-495:]
+
+    status = "SUCCESS" if ok else "ERROR"
+    if not ok and not schema_failed:
+        quota_blob = f"{error}\n{stderr or ''}\n{raw_text[:1000]}"
+        if (
+            api_err_status == 429
+            or bool(CLAUDE_QUOTA_ERROR_RE.search(quota_blob))
+            or _is_quota_error(quota_blob)
+        ):
+            status = "QUOTA_EXHAUSTED"
+
+    return {
+        "backend": label,
+        "provider": "claude-cli",
+        "model": resolved_model,
+        "requested_model": claude_model,
+        "reasoning_effort": eff_effort,
+        "ok": ok,
+        "status": status,
+        "duration_seconds": round(time.monotonic() - t0, 2),
+        "session_id": env_info["session_id"],
+        "parsed": parsed,
+        "raw_text": raw_text,
+        "usage": env_info["usage"],
         "error": error,
     }
 
@@ -3904,6 +4416,9 @@ def run_backends_parallel(
     gemini_model: str = "",
     preamble: Optional[str] = None,
     deadline: Optional[float] = None,
+    opus_provider: str = DEFAULT_OPUS_PROVIDER,
+    claude_model: str = DEFAULT_CLAUDE_MODEL,
+    claude_effort: str = DEFAULT_CLAUDE_EFFORT,
 ) -> List[Dict[str, Any]]:
     results_by_name: Dict[str, Dict[str, Any]] = {}
 
@@ -3920,6 +4435,18 @@ def run_backends_parallel(
                 label=lbl,
                 codex_model=codex_model,
                 codex_reasoning=codex_reasoning,
+                deadline=deadline,
+            )
+        if name == "opus" and opus_provider == "claude-cli":
+            return run_claude_backend(
+                prompt=prompt,
+                repo_dir=repo_dir,
+                schema_path=schema_path,
+                run_dir=run_dir,
+                timeout=timeout,
+                label=lbl,
+                claude_model=claude_model,
+                claude_effort=claude_effort,
                 deadline=deadline,
             )
         model_id = (gemini_model or BACKEND_MODELS[name]) if name == "gemini" else BACKEND_MODELS[name]
@@ -3942,9 +4469,17 @@ def run_backends_parallel(
             try:
                 res = fut.result()
             except Exception as exc:  # pragma: no cover - defensive fallback
+                if name == "codex":
+                    fb_model = codex_model or "codex-cli-default"
+                elif name == "opus" and opus_provider == "claude-cli":
+                    fb_model = claude_model
+                elif name == "gemini":
+                    fb_model = gemini_model or BACKEND_MODELS[name]
+                else:
+                    fb_model = BACKEND_MODELS.get(name, "")
                 res = {
                     "backend": name,
-                    "model": (codex_model or "codex-cli-default") if name == "codex" else ((gemini_model or BACKEND_MODELS[name]) if name == "gemini" else BACKEND_MODELS.get(name, "")),
+                    "model": fb_model,
                     "ok": False,
                     "status": "ERROR",
                     "duration_seconds": 0.0,
@@ -3955,6 +4490,9 @@ def run_backends_parallel(
                 }
                 if name == "codex":
                     res["reasoning_effort"] = codex_reasoning
+                elif name == "opus" and opus_provider == "claude-cli":
+                    res["provider"] = "claude-cli"
+                    res["reasoning_effort"] = claude_effort
             res["backend_key"] = name
             results_by_name[name] = res
 
@@ -4795,6 +5333,9 @@ def run_stage2_cross_exam(
     *,
     stage2_gemini_model: str = STAGE2_GEMINI_MODEL,
     stage2_opus_model: str = STAGE2_OPUS_MODEL,
+    opus_provider: str = DEFAULT_OPUS_PROVIDER,
+    claude_model: str = DEFAULT_CLAUDE_MODEL,
+    claude_effort: str = STAGE2_CLAUDE_EFFORT,
     deadline: Optional[float] = None,
     full_diff: str = "",
     static_context: str = "",
@@ -4874,11 +5415,17 @@ def run_stage2_cross_exam(
     def _run_peer(peer: str, items: List[Dict[str, Any]], lbl_suffix: str = "_xexam") -> Dict[str, Any]:
         eff_t = _peer_timeout()
         lbl = f"{peer}{lbl_suffix}"
+        if peer == "gemini":
+            peer_model = stage2_gemini_model
+        elif peer == "opus":
+            peer_model = claude_model if opus_provider == "claude-cli" else stage2_opus_model
+        else:
+            peer_model = codex_model
         if eff_t < 10:
             skip_rec: Dict[str, Any] = {
                 "backend": lbl,
                 "backend_key": peer,
-                "model": stage2_gemini_model if peer == "gemini" else (stage2_opus_model if peer == "opus" else codex_model),
+                "model": peer_model,
                 "ok": False,
                 "status": "timeout",
                 "duration_seconds": 0.0,
@@ -4889,33 +5436,66 @@ def run_stage2_cross_exam(
             }
             if peer == "codex":
                 skip_rec["reasoning_effort"] = codex_reasoning
+            elif peer == "opus" and opus_provider == "claude-cli":
+                skip_rec["provider"] = "claude-cli"
+                skip_rec["reasoning_effort"] = claude_effort
             return skip_rec
         prompt = build_cross_exam_prompt(_build_peer_summary(items), items, repo_dir)
-        if peer == "codex":
-            res = run_codex_backend(
-                prompt=prompt,
-                repo_dir=repo_dir,
-                schema_path=CROSS_EXAM_SCHEMA_PATH,
-                run_dir=run_dir,
-                timeout=eff_t,
-                ephemeral=True,
-                label=lbl,
-                codex_model=codex_model,
-                codex_reasoning=codex_reasoning,
-                deadline=deadline,
-            )
-        else:
-            model_id = stage2_gemini_model if peer == "gemini" else stage2_opus_model
-            res = run_agy_backend(
-                backend_name=lbl,
-                model_id=model_id,
-                prompt=prompt,
-                repo_dir=repo_dir,
-                schema_path=CROSS_EXAM_SCHEMA_PATH,
-                run_dir=run_dir,
-                timeout=eff_t,
-                deadline=deadline,
-            )
+        try:
+            if peer == "codex":
+                res = run_codex_backend(
+                    prompt=prompt,
+                    repo_dir=repo_dir,
+                    schema_path=CROSS_EXAM_SCHEMA_PATH,
+                    run_dir=run_dir,
+                    timeout=eff_t,
+                    ephemeral=True,
+                    label=lbl,
+                    codex_model=codex_model,
+                    codex_reasoning=codex_reasoning,
+                    deadline=deadline,
+                )
+            elif peer == "opus" and opus_provider == "claude-cli":
+                res = run_claude_backend(
+                    prompt=prompt,
+                    repo_dir=repo_dir,
+                    schema_path=CROSS_EXAM_SCHEMA_PATH,
+                    run_dir=run_dir,
+                    timeout=eff_t,
+                    label=lbl,
+                    claude_model=claude_model,
+                    claude_effort=claude_effort,
+                    deadline=deadline,
+                )
+            else:
+                model_id = stage2_gemini_model if peer == "gemini" else stage2_opus_model
+                res = run_agy_backend(
+                    backend_name=lbl,
+                    model_id=model_id,
+                    prompt=prompt,
+                    repo_dir=repo_dir,
+                    schema_path=CROSS_EXAM_SCHEMA_PATH,
+                    run_dir=run_dir,
+                    timeout=eff_t,
+                    deadline=deadline,
+                )
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            res = {
+                "backend": lbl,
+                "model": peer_model,
+                "ok": False,
+                "status": "ERROR",
+                "duration_seconds": 0.0,
+                "parsed": None,
+                "raw_text": "",
+                "usage": {},
+                "error": str(exc),
+            }
+            if peer == "codex":
+                res["reasoning_effort"] = codex_reasoning
+            elif peer == "opus" and opus_provider == "claude-cli":
+                res["provider"] = "claude-cli"
+                res["reasoning_effort"] = claude_effort
         res["backend_key"] = peer
         return res
 
@@ -5238,6 +5818,8 @@ def _collect_backend_stats(backend_results: Sequence[Dict[str, Any]]) -> List[Di
         }
         if "reasoning_effort" in r or r.get("reasoning_effort"):
             rec["reasoning_effort"] = str(r.get("reasoning_effort") or "")
+        if r.get("provider"):
+            rec["provider"] = str(r["provider"])
         stats_list.append(rec)
     return stats_list
 
@@ -5402,6 +5984,9 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
     recheck = bool(getattr(args, "recheck", False))
     codex_reasoning = resolve_codex_reasoning("plan-check", getattr(args, "codex_reasoning", None), recheck=recheck)
     gemini_model = resolve_gemini_model("plan-check", getattr(args, "gemini_model", None))
+    opus_provider = resolve_opus_provider(getattr(args, "opus_provider", None))
+    claude_model = resolve_claude_model(getattr(args, "claude_model", None))
+    claude_effort = resolve_claude_effort(getattr(args, "claude_effort", None))
     prior_block = _load_prior_blockers_block(getattr(args, "prior_summary", None))
     eff_focus = _merge_recheck_focus(args.focus or "", prior_block)
     plan_text, plan_label = _read_plan_input(args.plan_file)
@@ -5432,6 +6017,9 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         codex_reasoning=codex_reasoning,
         gemini_model=gemini_model,
         deadline=deadline,
+        opus_provider=opus_provider,
+        claude_model=claude_model,
+        claude_effort=claude_effort,
     )
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
@@ -5470,6 +6058,9 @@ def cmd_code_review(args: argparse.Namespace) -> int:
     recheck = bool(getattr(args, "recheck", False))
     codex_reasoning = resolve_codex_reasoning("code-review", getattr(args, "codex_reasoning", None), recheck=recheck)
     gemini_model = resolve_gemini_model("code-review", getattr(args, "gemini_model", None))
+    opus_provider = resolve_opus_provider(getattr(args, "opus_provider", None))
+    claude_model = resolve_claude_model(getattr(args, "claude_model", None))
+    claude_effort = resolve_claude_effort(getattr(args, "claude_effort", None))
     prior_block = _load_prior_blockers_block(getattr(args, "prior_summary", None))
     eff_focus = _merge_recheck_focus(args.focus or "", prior_block)
     inside_p = _run_git(repo_dir, ["rev-parse", "--is-inside-work-tree"])
@@ -5510,6 +6101,9 @@ def cmd_code_review(args: argparse.Namespace) -> int:
         codex_reasoning=codex_reasoning,
         gemini_model=gemini_model,
         deadline=deadline,
+        opus_provider=opus_provider,
+        claude_model=claude_model,
+        claude_effort=claude_effort,
     )
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
@@ -5558,6 +6152,9 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
     recheck = bool(getattr(args, "recheck", False))
     codex_reasoning = resolve_codex_reasoning("blind-council", getattr(args, "codex_reasoning", None), recheck=recheck)
     gemini_model = resolve_gemini_model("blind-council", getattr(args, "gemini_model", None))
+    opus_provider = resolve_opus_provider(getattr(args, "opus_provider", None))
+    claude_model = resolve_claude_model(getattr(args, "claude_model", None))
+    claude_effort = resolve_claude_effort(getattr(args, "claude_effort", None))
     backends, auto_skip_note = resolve_default_backends("blind-council", args.backends, recheck=recheck)
     prior_block = _load_prior_blockers_block(getattr(args, "prior_summary", None))
     eff_focus = _merge_recheck_focus(args.focus or "", prior_block)
@@ -5621,6 +6218,9 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
         codex_reasoning=codex_reasoning,
         gemini_model=gemini_model,
         deadline=deadline,
+        opus_provider=opus_provider,
+        claude_model=claude_model,
+        claude_effort=claude_effort,
     )
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
@@ -5654,6 +6254,9 @@ def cmd_blind_council(args: argparse.Namespace) -> int:
                 codex_reasoning=STAGE2_CODEX_REASONING,
                 stage2_gemini_model=getattr(args, "stage2_gemini_model", STAGE2_GEMINI_MODEL),
                 stage2_opus_model=STAGE2_OPUS_MODEL,
+                opus_provider=opus_provider,
+                claude_model=claude_model,
+                claude_effort=STAGE2_CLAUDE_EFFORT,
                 deadline=deadline,
                 full_diff=full_diff_for_s2,
                 static_context=static_ctx_for_s2,
@@ -5818,6 +6421,9 @@ def cmd_final_review(args: argparse.Namespace) -> int:
         hard_failures=checks_result["hard_failures"],
     )
     gemini_model = resolve_gemini_model("final-review", getattr(args, "gemini_model", None))
+    opus_provider = resolve_opus_provider(getattr(args, "opus_provider", None))
+    claude_model = resolve_claude_model(getattr(args, "claude_model", None))
+    claude_effort = resolve_claude_effort(getattr(args, "claude_effort", None))
 
     # Start LLM budget AFTER deterministic checks complete.
     total_budget = args.total_timeout if args.total_timeout else (args.timeout + DEEP_TOTAL_OVERHEAD)
@@ -5835,6 +6441,9 @@ def cmd_final_review(args: argparse.Namespace) -> int:
         gemini_model=gemini_model,
         preamble=FINAL_REVIEW_PREAMBLE,
         deadline=deadline,
+        opus_provider=opus_provider,
+        claude_model=claude_model,
+        claude_effort=claude_effort,
     )
     merge_meta: Dict[str, Any] = {}
     groups, sm_status = build_finding_groups(
@@ -5882,6 +6491,9 @@ def cmd_final_review(args: argparse.Namespace) -> int:
                 codex_reasoning=STAGE2_CODEX_REASONING,
                 stage2_gemini_model=getattr(args, "stage2_gemini_model", STAGE2_GEMINI_MODEL),
                 stage2_opus_model=STAGE2_OPUS_MODEL,
+                opus_provider=opus_provider,
+                claude_model=claude_model,
+                claude_effort=STAGE2_CLAUDE_EFFORT,
                 deadline=deadline,
                 full_diff=stage2_full_diff,
                 static_context=static_ctx_for_s2,
@@ -6412,6 +7024,13 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     raw_env_key_present = bool(provider_kv.get("env_key", "").strip())
 
     opus_enabled = is_opus_available()
+    opus_provider_error: Optional[str] = None
+    try:
+        opus_provider = resolve_opus_provider()
+    except ValueError as exc:
+        opus_provider = "invalid"
+        opus_provider_error = str(exc)
+
     pool = probe_lock_pool(
         max_concurrent=resolve_max_concurrent(),
         locks_dir=LOCKS_DIR,
@@ -6422,6 +7041,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "python_ok": sys.version_info >= (3, 9),
         "rules_variant": detect_rules_variant(),
         "opus_available": opus_enabled,
+        "opus_provider": opus_provider,
+        "opus_provider_error": opus_provider_error,
         "host_config_present": HOST_CONFIG_PATH.is_file(),
         "nested_guard_active": os.environ.get("ADVERSARIAL_COUNCIL_NESTED") == "1",
         "disable_guard_active": os.environ.get("ADVERSARIAL_COUNCIL_DISABLE") == "1",
@@ -6478,6 +7099,14 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     else:
         checks["codex_ok"] = False
 
+    use_claude_cli = opus_enabled and opus_provider == "claude-cli"
+    if use_claude_cli:
+        claude_path = resolve_binary("claude")
+        checks["claude_path"] = claude_path
+        checks["claude_model_default"] = resolve_claude_model()
+        checks["claude_effort_default"] = DEFAULT_CLAUDE_EFFORT
+        checks.update(probe_claude_cli(claude_path))
+
     all_agy_models = list(
         dict.fromkeys(
             list(BACKEND_MODELS.values())
@@ -6491,9 +7120,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             ]
         )
     )
+    need_agy_opus = opus_enabled and opus_provider == "agy"
     required_agy_models = (
         all_agy_models
-        if opus_enabled
+        if need_agy_opus
         else [mid for mid in all_agy_models if mid not in OPUS_AGY_MODELS]
     )
     checks["agy_models_required"] = required_agy_models
@@ -6512,8 +7142,10 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
     checks["all_ok"] = bool(
         checks["python_ok"]
+        and opus_provider_error is None
         and checks["codex_ok"]
         and checks["agy_ok"]
+        and (checks.get("claude_ok", False) if use_claude_cli else True)
         and checks["schemas_ok"]
     )
     sys.stdout.write(json.dumps(checks, indent=2, ensure_ascii=False) + "\n")
@@ -6524,6 +7156,7 @@ def _add_common_runtime_args(
     parser: argparse.ArgumentParser,
     *,
     include_worktree_check: bool = True,
+    include_opus_args: bool = True,
 ) -> None:
     parser.add_argument(
         "--codex-model",
@@ -6548,6 +7181,32 @@ def _add_common_runtime_args(
             "env: ADVERSARIAL_COUNCIL_FINAL_REVIEW_GEMINI_MODEL / ADVERSARIAL_COUNCIL_GEMINI_MODEL)"
         ),
     )
+    if include_opus_args:
+        parser.add_argument(
+            "--opus-provider",
+            default=None,
+            help=(
+                f"Provider for opus backend ({', '.join(VALID_OPUS_PROVIDERS)}; default: "
+                f"{DEFAULT_OPUS_PROVIDER}; env: ADVERSARIAL_COUNCIL_OPUS_PROVIDER or host_config.json)"
+            ),
+        )
+        parser.add_argument(
+            "--claude-model",
+            default=None,
+            help=(
+                f"Claude Code model override when --opus-provider claude-cli "
+                f"(default: {DEFAULT_CLAUDE_MODEL}; env: ADVERSARIAL_COUNCIL_CLAUDE_MODEL)"
+            ),
+        )
+        parser.add_argument(
+            "--claude-effort",
+            default=None,
+            help=(
+                f"Claude Code Stage 1 effort when --opus-provider claude-cli "
+                f"({', '.join(VALID_CLAUDE_EFFORTS)}; default: {DEFAULT_CLAUDE_EFFORT}; "
+                "env: ADVERSARIAL_COUNCIL_CLAUDE_EFFORT)"
+            ),
+        )
     parser.add_argument(
         "--allow-nested-harness",
         action="store_true",
@@ -6702,7 +7361,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ct.add_argument("--thread-id", default="", help="Existing Codex thread_id to resume")
     p_ct.add_argument("--no-schema", action="store_true", help="Disable JSON output schema")
     p_ct.add_argument("--timeout", type=int, default=std_timeout)
-    _add_common_runtime_args(p_ct, include_worktree_check=False)
+    _add_common_runtime_args(p_ct, include_worktree_check=False, include_opus_args=False)
 
     p_stats = sub.add_parser("stats", help="Read-only summary of recent council runs")
     p_stats.add_argument("--days", type=int, default=7, help="Lookback window in days (default: 7)")

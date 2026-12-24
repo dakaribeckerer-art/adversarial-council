@@ -1205,7 +1205,7 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
     def test_skill_docs_and_manifest_v230_guardrails(self) -> None:
         plugin_root = SCRIPT_DIR.parent
         manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "2.4.0")
+        self.assertEqual(manifest["version"], "2.5.0")
         fr_skill = (plugin_root / "skills" / "final-review" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("gemini-4-carbon-high", fr_skill)
         self.assertIn("gemini-helium-medium", fr_skill)
@@ -3602,6 +3602,313 @@ class TestConcurrencyAndIsolationV240(unittest.TestCase):
                 self.assertTrue((target_dir / "marker.txt").is_file())
             finally:
                 self._release_holder(p_hold)
+
+
+class TestClaudeCliProviderV250(unittest.TestCase):
+    def test_v250_resolve_opus_provider_and_effort_fail_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "host_config.json"
+            cfg.write_text(json.dumps({"opus_provider": "claude-cli"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADVERSARIAL_COUNCIL_OPUS_PROVIDER", None)
+                os.environ.pop("ADVERSARIAL_COUNCIL_CLAUDE_EFFORT", None)
+                self.assertEqual(cr.resolve_opus_provider(config_path=Path(td) / "missing.json"), "agy")
+                self.assertEqual(cr.resolve_opus_provider(config_path=cfg), "claude-cli")
+                self.assertEqual(cr.resolve_opus_provider("agy", config_path=cfg), "agy")
+                self.assertEqual(cr.resolve_claude_effort(), "high")
+                self.assertEqual(cr.resolve_claude_effort("medium"), "medium")
+
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_OPUS_PROVIDER": "claude-cli"}):
+                self.assertEqual(cr.resolve_opus_provider(config_path=Path(td) / "missing.json"), "claude-cli")
+
+            # Typos/invalid values MUST fail fast (no silent fallback to agy).
+            with mock.patch.dict(os.environ, {"ADVERSARIAL_COUNCIL_OPUS_PROVIDER": "claude-typ0"}):
+                with self.assertRaises(ValueError):
+                    cr.resolve_opus_provider(config_path=Path(td) / "missing.json")
+            bad_cfg = Path(td) / "bad_host.json"
+            bad_cfg.write_text(json.dumps({"opus_provider": "auto"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ADVERSARIAL_COUNCIL_OPUS_PROVIDER", None)
+                with self.assertRaises(ValueError):
+                    cr.resolve_opus_provider(config_path=bad_cfg)
+            with self.assertRaises(ValueError):
+                cr.resolve_claude_effort("ultra")
+
+    def test_v250_build_claude_command_flags_and_schema(self) -> None:
+        cmd = cr.build_claude_command(
+            cr.REVIEW_SCHEMA_PATH,
+            claude_model="opus",
+            claude_effort="high",
+            claude_bin="/usr/local/bin/claude",
+        )
+        self.assertEqual(cmd[:2], ["/usr/local/bin/claude", "-p"])
+        for req in cr.CLAUDE_REQUIRED_FLAGS:
+            self.assertIn(req, cmd)
+        self.assertNotIn("--bare", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
+        self.assertEqual(cmd[cmd.index("--permission-prompts") + 1], "none")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        schema_arg = cmd[cmd.index("--json-schema") + 1]
+        loaded = json.loads(schema_arg)
+        self.assertEqual(loaded["type"], "object")
+
+    def test_v250_parse_claude_envelope_usage_model_and_malformed_safety(self) -> None:
+        raw_env = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "api_error_status": None,
+            "session_id": "sess-123",
+            "structured_output": {"verdict": "safe_to_ship", "summary": "ok", "simplicity_counterfactual": "none", "findings": [], "residual_risks": [], "checked_scope": []},
+            "result": "{\"verdict\":\"safe_to_ship\"}",
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 5000,
+                "cache_read_input_tokens": 3000,
+                "output_tokens": 250,
+                "output_tokens_details": {"thinking_tokens": 42},
+            },
+            "modelUsage": {
+                "claude-haiku-helper": {"outputTokens": 20, "canonicalModel": "claude-haiku-4-5"},
+                "claude-opus-5-6": {"outputTokens": 230, "canonicalModel": "claude-opus-5-6"},
+            },
+        })
+        info = cr.parse_claude_envelope(raw_env, requested_model="opus")
+        self.assertEqual(info["canonical_model"], "claude-opus-5-6")
+        self.assertEqual(info["usage"]["input_tokens"], 5010)
+        self.assertEqual(info["usage"]["cache_read_tokens"], 3000)
+        self.assertEqual(info["usage"]["output_tokens"], 250)
+        self.assertEqual(info["usage"]["thinking_tokens"], 42)
+        self.assertFalse(info["is_error"])
+        self.assertEqual(info["subtype"], "success")
+
+        # Malformed usage fields must never raise.
+        bad_usage = json.dumps({
+            "subtype": "success",
+            "is_error": False,
+            "usage": {"input_tokens": "NaN", "output_tokens_details": None},
+            "modelUsage": {"claude-opus-5-6": {"thinkingTokens": 19}},
+            "result": "{}",
+        })
+        info2 = cr.parse_claude_envelope(bad_usage, requested_model="opus")
+        self.assertEqual(info2["usage"]["input_tokens"], 0)
+        self.assertEqual(info2["usage"]["thinking_tokens"], 19)
+
+    def test_v250_run_claude_backend_env_isolation_redaction_quota_and_closed_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            seen_env: Dict[str, str] = {}
+            fake_secret = "sk" + "-" + ("a" * 26)
+            fake_ambient = "sk" + "-ant-ambient-strip-test"
+
+            def fake_run(cmd, *, cwd, env, timeout, stdin_text=None):
+                seen_env.clear()
+                seen_env.update(env)
+                payload = {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "session_id": "s1",
+                    "structured_output": {
+                        "verdict": "ship_after_fixes",
+                        "summary": f"Found token {fake_secret} in repo",
+                        "simplicity_counterfactual": "simpler",
+                        "findings": [],
+                        "residual_risks": [],
+                        "checked_scope": ["app.py"],
+                    },
+                    "result": f"Found token {fake_secret} in repo",
+                    "usage": {"input_tokens": 5, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 20},
+                    "modelUsage": {"claude-opus-5-6": {"outputTokens": 20, "canonicalModel": "claude-opus-5-6"}},
+                }
+                return 0, json.dumps(payload), "", False
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "CLAUDECODE": "1",
+                    "CLAUDE_CODE_ENTRYPOINT": "cli",
+                    "ANTHROPIC_API_KEY": fake_ambient,
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:9999",
+                },
+                clear=False,
+            ), mock.patch.object(cr, "resolve_binary", return_value="/fake/claude"), \
+               mock.patch.object(cr, "run_subprocess_pg", side_effect=fake_run):
+                os.environ.pop("ADVERSARIAL_COUNCIL_CLAUDE_ALLOW_API_KEY", None)
+                res = cr.run_claude_backend("review this", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["provider"], "claude-cli")
+            self.assertEqual(res["model"], "claude-opus-5-6")
+            self.assertEqual(seen_env.get("ADVERSARIAL_COUNCIL_NESTED"), "1")
+            self.assertNotIn("CLAUDECODE", seen_env)
+            self.assertNotIn("CLAUDE_CODE_ENTRYPOINT", seen_env)
+            self.assertNotIn("ANTHROPIC_API_KEY", seen_env)
+            self.assertNotIn("ANTHROPIC_BASE_URL", seen_env)
+            # Secrets redacted recursively in both parsed and raw_text.
+            self.assertNotIn(fake_secret, json.dumps(res))
+
+            # Closed-object schema validation rejects unexpected extra root keys.
+            extra_key_env = json.dumps({
+                "subtype": "success",
+                "is_error": False,
+                "structured_output": {
+                    "verdict": "safe_to_ship",
+                    "summary": "ok",
+                    "simplicity_counterfactual": "none",
+                    "findings": [],
+                    "residual_risks": [],
+                    "checked_scope": [],
+                    "unexpected_extra_field": 123,
+                },
+                "result": "{}",
+            })
+            with mock.patch.object(cr, "resolve_binary", return_value="/fake/claude"), \
+                 mock.patch.object(cr, "run_subprocess_pg", return_value=(0, extra_key_env, "", False)):
+                res_extra = cr.run_claude_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_extra["ok"])
+            self.assertIn("unexpected field", res_extra["error"])
+            self.assertEqual(res_extra["status"], "ERROR")
+
+            # rc=0 error envelope (e.g. error_max_structured_output_retries) fails cleanly.
+            err_env = json.dumps({
+                "subtype": "error_max_structured_output_retries",
+                "is_error": True,
+                "result": "You've hit your 5-hour limit · resets 2pm",
+                "api_error_status": 429,
+            })
+            with mock.patch.object(cr, "resolve_binary", return_value="/fake/claude"), \
+                 mock.patch.object(cr, "run_subprocess_pg", return_value=(0, err_env, "", False)):
+                res_q = cr.run_claude_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_q["ok"])
+            self.assertEqual(res_q["status"], "QUOTA_EXHAUSTED")
+
+            # Missing binary returns error dict (never raises).
+            with mock.patch.object(cr, "resolve_binary", return_value=None):
+                res_missing = cr.run_claude_backend("p", rd, cr.REVIEW_SCHEMA_PATH, rd, 60)
+            self.assertFalse(res_missing["ok"])
+            self.assertIn("not found", res_missing["error"])
+
+    def test_v250_stage1_stage2_routing_and_doctor_no_pii(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Stage 1 routing dispatches opus -> run_claude_backend when opus_provider="claude-cli".
+            with mock.patch.object(cr, "run_claude_backend", return_value={
+                "backend": "opus", "provider": "claude-cli", "model": "claude-opus-5-6",
+                "ok": True, "status": "SUCCESS", "duration_seconds": 1.0,
+                "parsed": {"verdict": "safe_to_ship", "summary": "ok", "simplicity_counterfactual": "c", "findings": [], "residual_risks": [], "checked_scope": []},
+                "raw_text": "{}", "usage": {}, "error": "",
+            }) as m_claude, mock.patch.object(cr, "run_agy_backend") as m_agy:
+                results = cr.run_backends_parallel(
+                    backends=["opus"], prompt="p", repo_dir=d, schema_path=cr.REVIEW_SCHEMA_PATH,
+                    run_dir=d, timeout=60, opus_provider="claude-cli", claude_model="opus", claude_effort="high",
+                )
+            m_claude.assert_called_once()
+            m_agy.assert_not_called()
+            self.assertEqual(results[0]["provider"], "claude-cli")
+            stats = cr._collect_backend_stats(results)
+            self.assertEqual(stats[0]["provider"], "claude-cli")
+
+            # Stage 2 fallback opus peer uses STAGE2_CLAUDE_EFFORT="medium" and catches exceptions.
+            agg = {
+                "succeeded_backends": ["codex", "opus"],
+                "groups": [{
+                    "group_id": "G-1", "severity": "P1", "category": "correctness",
+                    "title": "bug", "location": "a.py:1", "families": ["openai"], "lone_family": "openai",
+                    "entries": [{"finding": {"scenario": "s", "evidence": "e"}}],
+                }],
+            }
+            with mock.patch.object(cr, "run_claude_backend", return_value={
+                "backend": "opus_xexam", "provider": "claude-cli", "model": "claude-opus-5-6",
+                "ok": True, "status": "SUCCESS", "duration_seconds": 0.5,
+                "parsed": {"assessments": [{"finding_id": "G-1", "verdict": "confirmed", "rationale": "r", "evidence": "e"}]},
+                "raw_text": "{}", "usage": {}, "error": "",
+            }) as m_s2:
+                ce_map, ce_res, _ = cr.run_stage2_cross_exam(
+                    target_summary="ctx", aggregated=agg, repo_dir=d, run_dir=d, timeout=60,
+                    opus_provider="claude-cli", claude_model="opus", claude_effort=cr.STAGE2_CLAUDE_EFFORT,
+                )
+            self.assertEqual(m_s2.call_args.kwargs["claude_effort"], "medium")
+            self.assertEqual(ce_map["G-1"][0]["verdict"], "confirmed")
+            self.assertEqual(ce_res[0]["provider"], "claude-cli")
+
+            # cmd_doctor with opus_provider=claude-cli omits OPUS_AGY_MODELS and strips PII (email/orgId).
+            gemini_only_models = "\n".join([
+                "gemini-4-neon-xhigh", "gemini-4-carbon-high", "gemini-4-neon-medium",
+                "gemini-helium-low", "gemini-helium-medium",
+            ])
+            help_flags = " ".join(cr.CLAUDE_REQUIRED_FLAGS)
+            auth_with_pii = json.dumps({
+                "loggedIn": True,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "subscriptionType": "pro",
+                "email": "private-user@example.com",
+                "orgId": "org-secret-id-999",
+                "orgName": "Private Org",
+            })
+
+            def fake_sub(cmd, **_kw):
+                if cmd[0] == "/fake/codex":
+                    return subprocess.CompletedProcess(cmd, 0, "codex-cli 0.178.0\n", "")
+                if cmd[0] == "/fake/agy":
+                    return subprocess.CompletedProcess(cmd, 0, gemini_only_models + "\n", "")
+                if cmd[0] == "/fake/claude":
+                    if "--version" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, "2.1.357 (Claude Code)\n", "")
+                    if "--help" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, help_flags + "\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, auth_with_pii + "\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+            cfg_p = d / "host_config.json"
+            cfg_p.write_text(json.dumps({"opus_available": True, "opus_provider": "claude-cli"}), encoding="utf-8")
+            ns = cr.build_parser().parse_args(["doctor"])
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(cr, "HOST_CONFIG_PATH", cfg_p), \
+                 mock.patch.object(cr, "LOCKS_DIR", d / "locks"), \
+                 mock.patch.object(cr, "LOCK_FILE_PATH", d / "active.lock"), \
+                 mock.patch.object(cr, "extract_user_codex_provider", return_value=(None, {})), \
+                 mock.patch.object(cr, "resolve_binary", side_effect=lambda n: f"/fake/{n}"), \
+                 mock.patch.object(cr.subprocess, "run", side_effect=fake_sub), \
+                 redirect_stdout(buf):
+                os.environ.pop("ADVERSARIAL_COUNCIL_OPUS_PROVIDER", None)
+                rc = cr.cmd_doctor(ns)
+            raw_doc = buf.getvalue()
+            doc = json.loads(raw_doc)
+            self.assertEqual(rc, 0, doc)
+            self.assertTrue(doc["all_ok"])
+            self.assertEqual(doc["opus_provider"], "claude-cli")
+            self.assertTrue(doc["claude_ok"])
+            self.assertTrue(doc["claude_flags_ok"])
+            self.assertTrue(doc["claude_logged_in"])
+            self.assertNotIn("claude-opus-5-5-high", doc["agy_models_required"])
+            self.assertNotIn("private-user@example.com", raw_doc)
+            self.assertNotIn("org-secret-id-999", raw_doc)
+            self.assertNotIn("Private Org", raw_doc)
+
+            # Invalid opus_provider in host_config.json -> doctor returns exit 1, all_ok=False.
+            bad_cfg = d / "bad_host.json"
+            bad_cfg.write_text(json.dumps({"opus_provider": "bad-provider"}), encoding="utf-8")
+            buf2 = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(cr, "HOST_CONFIG_PATH", bad_cfg), \
+                 mock.patch.object(cr, "LOCKS_DIR", d / "locks"), \
+                 mock.patch.object(cr, "LOCK_FILE_PATH", d / "active.lock"), \
+                 mock.patch.object(cr, "extract_user_codex_provider", return_value=(None, {})), \
+                 mock.patch.object(cr, "resolve_binary", side_effect=lambda n: f"/fake/{n}"), \
+                 mock.patch.object(cr.subprocess, "run", side_effect=fake_sub), \
+                 redirect_stdout(buf2):
+                os.environ.pop("ADVERSARIAL_COUNCIL_OPUS_PROVIDER", None)
+                rc2 = cr.cmd_doctor(ns)
+            doc2 = json.loads(buf2.getvalue())
+            self.assertEqual(rc2, 1)
+            self.assertFalse(doc2["all_ok"])
+            self.assertTrue(doc2["opus_provider_error"])
 
 
 if __name__ == "__main__":

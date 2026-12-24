@@ -50,7 +50,7 @@ Stress-test an implementation plan, RFC, spec, architecture/methodology document
    ```
    - Optional flags:
      - `--recheck` for Pass 2 convergence mode (verify prior P0/P1 fixes and regressions only; do not invent new scope), optionally paired with `--prior-summary <pass1_run_dir>/summary.json`.
-     - `--backends codex,opus,gemini` to add Claude Opus 5.5 (High) for critical/irreversible plans (DB/storage/network migrations, auth/security, prod deploys). Always use `codex,gemini` for `--recheck`.
+     - `--backends codex,opus,gemini` to add Claude Opus (via `agy` by default, or `--opus-provider claude-cli` to use local Claude Code CLI) for critical/irreversible plans (DB/storage/network migrations, auth/security, prod deploys). Always use `codex,gemini` for `--recheck`.
      - `--codex-model <slug>` to override the default `gpt-6.3-astra` (empty string uses config default).
      - `--codex-reasoning <effort>` to override the default `high` (env: `ADVERSARIAL_COUNCIL_CODEX_REASONING`).
      - `--gemini-model <slug>` to override the default `gemini-4-neon-xhigh`.
