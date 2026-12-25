@@ -55,6 +55,10 @@ FALLBACK_BIN_DIRS: Tuple[Path, ...] = (
     Path("/opt/homebrew/bin"),
     Path("/usr/local/bin"),
 )
+VERIFY_GATE_CANDIDATES: Tuple[Tuple[str, ...], ...] = (
+    ("scripts", "verify.sh"),
+    ("bin", "verify"),
+)
 
 # Secret redaction patterns (order matters: complete PEM blocks, then bounded truncated PEM).
 _PEM_BLOCK_RE = re.compile(
@@ -376,12 +380,21 @@ def resolve_auto_git_scope(
     }
 
 
-def _build_check_env() -> Dict[str, str]:
+def _build_check_env(repo_dir: Optional[Path] = None) -> Dict[str, str]:
     env = dict(os.environ)
     env["ADVERSARIAL_COUNCIL_NESTED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CI"] = "true"
     parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if repo_dir is not None:
+        venv_dirs: List[str] = []
+        for venv in (repo_dir / ".venv" / "bin", repo_dir / "venv" / "bin"):
+            if venv.is_dir():
+                vs = str(venv)
+                if vs not in venv_dirs:
+                    venv_dirs.append(vs)
+        if venv_dirs:
+            parts = venv_dirs + [p for p in parts if p not in venv_dirs]
     for d in FALLBACK_BIN_DIRS:
         ds = str(d)
         if d.is_dir() and ds not in parts:
@@ -427,7 +440,7 @@ def _run_check_subprocess(
 ) -> Tuple[int, str, str, bool, float]:
     """Run a check command safely with process-group timeout and DEVNULL stdin."""
     t0 = time.monotonic()
-    env = _build_check_env()
+    env = _build_check_env(repo_dir=cwd)
     if env_extra:
         env.update(env_extra)
     exec_cmd: List[str] = ["/bin/bash", "-c", shell_cmd] if shell_cmd is not None else list(cmd)
@@ -471,6 +484,24 @@ def _find_tool(repo_dir: Path, name: str) -> Optional[str]:
         cand = d / name
         if cand.is_file() and os.access(str(cand), os.X_OK):
             return str(cand)
+    return None
+
+
+def _find_repo_python(repo_dir: Path) -> str:
+    for venv in (repo_dir / ".venv" / "bin", repo_dir / "venv" / "bin"):
+        for name in ("python3", "python"):
+            cand = venv / name
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                return str(cand)
+    return sys.executable
+
+
+def _find_verify_gate(repo_dir: Path) -> Optional[Path]:
+    """Return canonical executable repo verification gate if present (scripts/verify.sh or bin/verify)."""
+    for parts in VERIFY_GATE_CANDIDATES:
+        cand = repo_dir.joinpath(*parts)
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return cand
     return None
 
 
@@ -1243,7 +1274,11 @@ def parse_test_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, Any
     lines = combined.splitlines()
     keep_idxs: Set[int] = set()
     for i, ln in enumerate(lines):
-        if re.search(r"(?:^FAILED\s|^ERROR:\s|^FAIL:\s|^---\s+FAIL:|Traceback \(most recent|AssertionError|warnings summary)", ln):
+        if re.search(
+            r"(?:^FAILED\s|^ERROR:\s|^FAIL:\s|^---\s+FAIL:|Traceback \(most recent|AssertionError|warnings summary|"
+            r"\[(?:GATE|VERIFY)[:\s](?:FAIL|ERROR|COULD_NOT_RUN)|^VERIFY_FAIL:)",
+            ln,
+        ):
             for j in range(max(0, i - 1), min(len(lines), i + 10)):
                 keep_idxs.add(j)
     for j in range(max(0, len(lines) - 20), len(lines)):
@@ -1726,8 +1761,9 @@ def detect_and_run_tests(
     test_cmd: str = "",
     test_timeout: int = DEFAULT_TEST_TIMEOUT,
     deadline: Optional[float] = None,
+    skip_verify_gate: bool = False,
 ) -> Dict[str, Any]:
-    """Run explicit or auto-detected safe local unit tests and parse output."""
+    """Run explicit, canonical repo verify-gate, or auto-detected safe local unit tests."""
     def _remaining_timeout() -> int:
         return test_timeout if deadline is None else max(0, min(test_timeout, int(deadline - time.monotonic())))
 
@@ -1767,6 +1803,23 @@ def detect_and_run_tests(
         rec = _make_cmd_record("custom_tests", "tests", test_cmd.strip(), rc, out, err, to, dur)
         return _reconcile_test_record(rec, parsed, rc, to)
 
+    # Prefer canonical repo verification gate (./scripts/verify.sh or ./bin/verify) when present.
+    verify_gate = None if skip_verify_gate else _find_verify_gate(repo_dir)
+    if verify_gate is not None:
+        rel_gate = verify_gate.relative_to(repo_dir).as_posix()
+        display = f"./{rel_gate}"
+        rc, out, err, to, dur = _run_check_subprocess([str(verify_gate)], repo_dir, eff_t)
+        parsed = parse_test_output(out, err, rc)
+        rec = _make_cmd_record("verify", "tests", display, rc, out, err, to, dur)
+        rec = _reconcile_test_record(rec, parsed, rc, to)
+        if rec["status"] == "PASS" and parsed["framework"] == "generic" and not parsed["anomalies"]:
+            clean_out = _ANSI_ESCAPE_RE.sub("", out or "")
+            non_empty = [ln.strip() for ln in clean_out.splitlines() if ln.strip()]
+            if non_empty:
+                hint_line = redact_secrets(non_empty[-1]).replace("|", "/")[:140]
+                rec["summary"] = f"exit=0 ({hint_line})"
+        return rec
+
     # Auto-detect safe local unit test suite.
     env_extra: Optional[Dict[str, str]] = None
     pytest_bin = _find_tool(repo_dir, "pytest")
@@ -1778,6 +1831,7 @@ def detect_and_run_tests(
     else:
         ut_cands = _find_unittest_candidates(repo_dir, deadline=deadline, max_candidates=3)
         if ut_cands:
+            repo_py = _find_repo_python(repo_dir)
             last_rec: Optional[Dict[str, Any]] = None
             first_skipped_rec: Optional[Dict[str, Any]] = None
             for idx, ut_dir in enumerate(ut_cands):
@@ -1785,7 +1839,7 @@ def detect_and_run_tests(
                 if eff_t <= 0 or (idx > 0 and eff_t < 5):
                     break
                 rel = "." if ut_dir == repo_dir else str(ut_dir.relative_to(repo_dir))
-                cmd = [sys.executable, "-m", "unittest", "discover", "-s", rel, "-p", "test_*.py", "-v"]
+                cmd = [repo_py, "-m", "unittest", "discover", "-s", rel, "-p", "test_*.py", "-v"]
                 display = f"python3 -m unittest discover -s {rel} -p test_*.py"
                 rc, out, err, to, dur = _run_check_subprocess(cmd, repo_dir, eff_t)
                 parsed = parse_test_output(out, err, rc)
@@ -1932,6 +1986,12 @@ def collect_final_review_evidence(
                     "parsed": None,
                 })
         else:
+            use_verify_gate = (
+                not no_tests
+                and not skip_repo_check
+                and not test_cmd.strip()
+                and _find_verify_gate(repo_dir) is not None
+            )
             checks.extend(
                 detect_and_run_linters(
                     repo_dir,
@@ -1939,7 +1999,7 @@ def collect_final_review_evidence(
                     run_dir,
                     lint_cmd=lint_cmd,
                     deadline=deadline,
-                    skip_repo_check=bool(skip_repo_check or no_tests),
+                    skip_repo_check=bool(skip_repo_check or no_tests or use_verify_gate),
                 )
             )
             if not no_tests:
@@ -1948,6 +2008,7 @@ def collect_final_review_evidence(
                     run_dir,
                     test_cmd=test_cmd,
                     deadline=deadline,
+                    skip_verify_gate=bool(skip_repo_check),
                 )
                 checks.append(t_rec)
                 tests_ran = t_rec["status"] != "SKIPPED"

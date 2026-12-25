@@ -1521,12 +1521,28 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             self.assertEqual(st["per_backend"]["opus"]["input_tokens"], 750)
 
     def test_v231_final_review_skips_opus_on_hard_failures_and_supports_prior_summary(self) -> None:
-        b_auto, note = cr.resolve_default_backends("final-review", None, hard_failures=["pytest"])
+        # Non-syntax hard failures (tests / verify / repo-check) keep Opus enabled; syntax failures skip Opus.
+        b_test_fail, note_test_fail = cr.resolve_default_backends(
+            "final-review", None, hard_failures=["pytest"], opus_available=True
+        )
+        self.assertEqual(b_test_fail, ["codex", "opus", "gemini"])
+        self.assertIsNone(note_test_fail)
+        b_auto, note = cr.resolve_default_backends(
+            "final-review", None, hard_failures=["syntax"], opus_available=True
+        )
         self.assertEqual(b_auto, ["codex", "gemini"])
         self.assertIn("Opus 5.5 skipped automatically", note or "")
-        b_forced, note2 = cr.resolve_default_backends("final-review", "codex,opus,gemini", hard_failures=["pytest"])
+        self.assertIn("syntax", note or "")
+        b_forced, note2 = cr.resolve_default_backends(
+            "final-review", "codex,opus,gemini", hard_failures=["syntax"], opus_available=True
+        )
         self.assertEqual(b_forced, ["codex", "opus", "gemini"])
         self.assertIsNone(note2)
+        b_no_opus, note_no_opus = cr.resolve_default_backends(
+            "final-review", None, hard_failures=["syntax"], opus_available=False
+        )
+        self.assertEqual(b_no_opus, ["codex", "gemini"])
+        self.assertIn("disabled on this host", note_no_opus or "")
 
         with tempfile.TemporaryDirectory() as td:
             ps = Path(td) / "summary.json"
@@ -2140,7 +2156,10 @@ class TestV23PatchesAndFinalReview(unittest.TestCase):
             self.assertEqual(cr.resolve_codex_reasoning("blind-council", None), "xhigh")
             self.assertEqual(cr.resolve_codex_reasoning("final-review", None, recheck=True), "high")
             self.assertEqual(cr.resolve_codex_reasoning("blind-council", None, recheck=True), "high")
-            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["pytest"]), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["pytest"]), "xhigh")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["verify", "repo-check"]), "xhigh")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["syntax"]), "high")
+            self.assertEqual(cr.resolve_codex_reasoning("final-review", None, hard_failures=["syntax", "pytest"]), "high")
             self.assertEqual(cr.resolve_codex_reasoning("plan-check", None), "high")
             self.assertEqual(cr.resolve_codex_reasoning("code-review", None), "high")
             self.assertEqual(cr.resolve_codex_reasoning("codex-turn", None), "high")
@@ -3922,6 +3941,214 @@ class TestClaudeCliProviderV250(unittest.TestCase):
             self.assertEqual(rc2, 1)
             self.assertFalse(doc2["all_ok"])
             self.assertTrue(doc2["opus_provider_error"])
+
+    def test_v251_verify_gate_detection_venv_path_and_syntax_only_opus_skip(self) -> None:
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # 1. Trusted git repo with ./scripts/verify.sh + broken ./bin/repo-check + failing test_*.py:
+            #    verify.sh runs in place of bare repo-check and bare pytest/unittest.
+            repo = d / "repo_verify_sh"
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "bin").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "tests" / "test_env_coupled.py").write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_boom(self):\n"
+                "        raise FileNotFoundError('/opt/vm_only/bin/infra')\n",
+                encoding="utf-8",
+            )
+            rc_script = repo / "bin" / "repo-check"
+            rc_script.write_text("#!/usr/bin/env bash\necho 'bare repo-check should not run' >&2\nexit 1\n", encoding="utf-8")
+            rc_script.chmod(0o755)
+            vg_script = repo / "scripts" / "verify.sh"
+            dummy_tok = "sk-" + "dummy1234567890abcdef"
+            vg_script.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '\\033[32m[GATE:PASS] stage=verify suites_ran=3 token={dummy_tok}\\033[0m\\n'\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            vg_script.chmod(0o755)
+
+            run_dir = d / "run1"
+            run_dir.mkdir()
+            ev = cr.frc.collect_final_review_evidence(
+                repo_dir=repo,
+                changed_files=["app.py"],
+                diff_text="diff --git a/app.py b/app.py\n+++ b/app.py\n@@ -1 +1 @@\n+x = 1\n",
+                run_dir=run_dir,
+                is_nongit=False,
+            )
+            names = [c["name"] for c in ev["checks"]]
+            self.assertIn("verify", names)
+            self.assertNotIn("repo-check", names)
+            self.assertNotIn("pytest", names)
+            self.assertNotIn("unittest", names)
+            self.assertEqual(ev["hard_failures"], [])
+            v_rec = next(c for c in ev["checks"] if c["name"] == "verify")
+            self.assertEqual(v_rec["status"], "PASS")
+            self.assertEqual(v_rec["command"], "./scripts/verify.sh")
+            self.assertIn("[GATE:PASS]", v_rec["summary"])
+            self.assertNotIn("\x1b[", v_rec["summary"])
+            self.assertNotIn(dummy_tok, v_rec["summary"])
+            self.assertIn("[REDACTED", v_rec["summary"])
+
+            # 2. --no-repo-check skips scripts/verify.sh (and bin/repo-check) and falls back to test detection.
+            ev_skip = cr.frc.collect_final_review_evidence(
+                repo_dir=repo,
+                changed_files=["app.py"],
+                diff_text="",
+                run_dir=run_dir,
+                skip_repo_check=True,
+                is_nongit=False,
+            )
+            skip_names = [c["name"] for c in ev_skip["checks"]]
+            self.assertNotIn("verify", skip_names)
+            self.assertNotIn("repo-check", skip_names)
+            self.assertTrue("pytest" in skip_names or "unittest" in skip_names)
+
+            # 3. Explicit --test-cmd overrides scripts/verify.sh.
+            ev_custom = cr.frc.collect_final_review_evidence(
+                repo_dir=repo,
+                changed_files=["app.py"],
+                diff_text="",
+                run_dir=run_dir,
+                test_cmd="printf 'Ran 2 tests in 0.01s\\n\\nOK\\n'",
+                skip_repo_check=True,
+                is_nongit=False,
+            )
+            self.assertIn("custom_tests", [c["name"] for c in ev_custom["checks"]])
+            self.assertNotIn("verify", [c["name"] for c in ev_custom["checks"]])
+
+            # 4. Non-git directory NEVER auto-executes scripts/verify.sh.
+            ev_nongit = cr.frc.collect_final_review_evidence(
+                repo_dir=repo,
+                changed_files=["app.py"],
+                diff_text="",
+                run_dir=run_dir,
+                is_nongit=True,
+            )
+            self.assertNotIn("verify", [c["name"] for c in ev_nongit["checks"]])
+
+            # 5. ./bin/verify works when scripts/verify.sh is absent; non-executable verify is ignored.
+            repo_bin = d / "repo_bin_verify"
+            (repo_bin / "bin").mkdir(parents=True)
+            bv = repo_bin / "bin" / "verify"
+            bv.write_text("#!/usr/bin/env bash\necho 'gate=verify tests_ran=5 status=pass'\n", encoding="utf-8")
+            bv.chmod(0o644)
+            self.assertIsNone(cr.frc._find_verify_gate(repo_bin))
+            bv.chmod(0o755)
+            self.assertEqual(cr.frc._find_verify_gate(repo_bin), bv)
+            v_bin_rec = cr.frc.detect_and_run_tests(repo_bin, run_dir)
+            self.assertEqual(v_bin_rec["name"], "verify")
+            self.assertEqual(v_bin_rec["command"], "./bin/verify")
+            self.assertEqual(v_bin_rec["status"], "PASS")
+            self.assertIn("gate=verify tests_ran=5 status=pass", v_bin_rec["summary"])
+
+            # 6. Failing verify.sh records hard_failures=['verify'] and preserves [GATE:FAIL] excerpt.
+            bv.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo '[GATE:FAIL] stage=py-pytest-mac' >&2\n"
+                "for i in $(seq 1 30); do echo \"noise line $i\"; done\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            ev_fail = cr.frc.collect_final_review_evidence(
+                repo_dir=repo_bin,
+                changed_files=[],
+                diff_text="",
+                run_dir=run_dir,
+                is_nongit=False,
+            )
+            self.assertEqual(ev_fail["hard_failures"], ["verify"])
+            vf_rec = next(c for c in ev_fail["checks"] if c["name"] == "verify")
+            self.assertEqual(vf_rec["status"], "FAIL")
+            self.assertIn("[GATE:FAIL] stage=py-pytest-mac", vf_rec["details"])
+
+            # 7. _build_check_env(repo_dir) prepends repo .venv/bin so #!/usr/bin/env python3 scripts find venv Python.
+            repo_venv = d / "repo_venv"
+            (repo_venv / ".venv" / "bin").mkdir(parents=True)
+            (repo_venv / "bin").mkdir(parents=True)
+            fake_py = repo_venv / ".venv" / "bin" / "python3"
+            fake_py.write_text("#!/usr/bin/env bash\necho 'FROM_VENV_PYTHON'\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            env_v = cr.frc._build_check_env(repo_dir=repo_venv)
+            self.assertEqual(env_v["PATH"].split(os.pathsep)[0], str(repo_venv / ".venv" / "bin"))
+            self.assertEqual(cr.frc._find_repo_python(repo_venv), str(fake_py))
+            rc_venv = repo_venv / "bin" / "repo-check"
+            rc_venv.write_text("#!/usr/bin/env bash\npython3 --version\n", encoding="utf-8")
+            rc_venv.chmod(0o755)
+            lints_v = cr.frc.detect_and_run_linters(repo_venv, [], run_dir)
+            self.assertEqual(lints_v[0]["name"], "repo-check")
+            self.assertEqual(lints_v[0]["status"], "PASS")
+            self.assertIn("FROM_VENV_PYTHON", lints_v[0]["details"])
+
+            # 8. End-to-end cmd_final_review:
+            #    (a) failing verify.sh with valid syntax -> Opus STILL runs, Codex stays xhigh, verdict floored at do_not_ship.
+            #    (b) broken Python syntax -> Opus skipped automatically, Codex downgraded to high, verdict do_not_ship.
+            git_repo = d / "git_e2e"
+            git_repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(git_repo), check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(git_repo), check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(git_repo), check=True)
+            (git_repo / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            (git_repo / "scripts").mkdir()
+            g_vg = git_repo / "scripts" / "verify.sh"
+            g_vg.write_text("#!/usr/bin/env bash\necho '[GATE:FAIL] stage=tests' >&2\nexit 1\n", encoding="utf-8")
+            g_vg.chmod(0o755)
+            subprocess.run(["git", "add", "."], cwd=str(git_repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(git_repo), check=True)
+
+            captured_calls: list = []
+
+            def fake_parallel(**kwargs):
+                captured_calls.append({
+                    "backends": list(kwargs["backends"]),
+                    "codex_reasoning": kwargs["codex_reasoning"],
+                })
+                return [_mk_res(b, []) for b in kwargs["backends"]]
+
+            rd_a = d / "rd_a"
+            rd_b = d / "rd_b"
+            rd_a.mkdir()
+            rd_b.mkdir()
+            parser = cr.build_parser()
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(cr, "is_opus_available", return_value=True), \
+                 mock.patch.object(cr, "run_backends_parallel", side_effect=fake_parallel), \
+                 mock.patch.object(cr, "prune_old_runs", return_value={"deleted": 0}), \
+                 mock.patch.object(cr, "create_run_dir", side_effect=[rd_a, rd_b]):
+                os.environ.pop("ADVERSARIAL_COUNCIL_CODEX_REASONING", None)
+                buf_a = io.StringIO()
+                with redirect_stdout(buf_a):
+                    rc_a = cr.cmd_final_review(
+                        parser.parse_args(["final-review", "--repo", str(git_repo), "--no-cross-exam", "--no-prune"])
+                    )
+                self.assertEqual(rc_a, 0)
+                sum_a = json.loads(buf_a.getvalue())
+                self.assertEqual(sum_a["hard_failures"], ["verify"])
+                self.assertEqual(sum_a["verdict"], "do_not_ship")
+                self.assertEqual(captured_calls[0]["backends"], ["codex", "opus", "gemini"])
+                self.assertEqual(captured_calls[0]["codex_reasoning"], "xhigh")
+
+                # Break syntax in uncommitted mod.py -> Opus auto-skipped & Codex downgraded to high.
+                (git_repo / "mod.py").write_text("def broken(:\n", encoding="utf-8")
+                buf_b = io.StringIO()
+                with redirect_stdout(buf_b):
+                    rc_b = cr.cmd_final_review(
+                        parser.parse_args(["final-review", "--repo", str(git_repo), "--no-cross-exam", "--no-prune"])
+                    )
+                self.assertEqual(rc_b, 0)
+                sum_b = json.loads(buf_b.getvalue())
+                self.assertIn("syntax", sum_b["hard_failures"])
+                self.assertEqual(sum_b["verdict"], "do_not_ship")
+                self.assertEqual(captured_calls[1]["backends"], ["codex", "gemini"])
+                self.assertEqual(captured_calls[1]["codex_reasoning"], "high")
+                self.assertIn("syntax checks failed", (rd_b / "report.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

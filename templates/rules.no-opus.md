@@ -22,7 +22,7 @@ Invoke them **ONLY** when the user explicitly triggers one of the slash commands
 - **Host model profile (`host_config.json`: `opus_available: false`)**: This host is configured for Gemini + Codex (`claude-opus-5-5-*` unavailable). All council commands run in 2-vendor cross-family mode (`codex` `gpt-6.3-astra` + `gemini` via `agy`):
   - `plan-check` and `code-review`: `codex` (`effort=high`) + `gemini-4-neon-xhigh`.
   - `blind-council`: `codex` (`effort=xhigh` on clean Pass 1, `high` on `--recheck`) + `gemini-4-neon-xhigh`, with Stage 2 `codex (high) <-> gemini-4-neon-medium`.
-  - `final-review`: `codex` (`effort=xhigh` on clean Pass 1, `high` on `--recheck` or hard check failures) + `gemini-4-carbon-high`, with Stage 2 `codex (high) <-> gemini-4-neon-medium`.
+  - `final-review`: `codex` (`effort=xhigh` on Pass 1, `high` on `--recheck` or syntax check failures) + `gemini-4-carbon-high`, with Stage 2 `codex (high) <-> gemini-4-neon-medium`.
 
 ### 3. Swarm boundary
 

@@ -427,6 +427,13 @@ def resolve_gemini_model(mode: str, raw_model: Optional[str]) -> str:
     return os.environ.get("ADVERSARIAL_COUNCIL_GEMINI_MODEL") or BACKEND_MODELS["gemini"]
 
 
+SYNTAX_HARD_FAILURE_NAMES: Tuple[str, ...] = ("syntax",)
+
+
+def _syntax_hard_failures(hard_failures: Sequence[str]) -> List[str]:
+    return [str(h) for h in hard_failures if str(h) in SYNTAX_HARD_FAILURE_NAMES]
+
+
 def resolve_codex_reasoning(
     mode: str,
     raw_effort: Optional[str],
@@ -439,7 +446,7 @@ def resolve_codex_reasoning(
     env_val = os.environ.get("ADVERSARIAL_COUNCIL_CODEX_REASONING")
     if env_val is not None:
         return _validate_codex_reasoning(env_val)
-    if mode in ("final-review", "blind-council") and not recheck and not hard_failures:
+    if mode in ("final-review", "blind-council") and not recheck and not _syntax_hard_failures(hard_failures):
         return DEEP_REVIEW_CODEX_REASONING
     return DEFAULT_CODEX_REASONING
 
@@ -5856,17 +5863,18 @@ def resolve_default_backends(
     if mode in ("blind-council", "final-review"):
         if recheck:
             return ["codex", "gemini"], None
-        if mode == "final-review" and hard_failures:
-            note = (
-                f"Opus 5.5 skipped automatically because hard automated checks failed "
-                f"({', '.join(hard_failures)}); pass --backends codex,opus,gemini to force Opus."
-            )
-            return ["codex", "gemini"], note
         eff_opus = is_opus_available() if opus_available is None else bool(opus_available)
         if not eff_opus:
             note = (
                 "Opus 5.5 skipped automatically because Opus is disabled on this host "
                 "(host_config.json / ADVERSARIAL_COUNCIL_DISABLE_OPUS); running codex,gemini."
+            )
+            return ["codex", "gemini"], note
+        syntax_failures = _syntax_hard_failures(hard_failures)
+        if mode == "final-review" and syntax_failures:
+            note = (
+                f"Opus 5.5 skipped automatically because syntax checks failed "
+                f"({', '.join(syntax_failures)}); pass --backends codex,opus,gemini to force Opus."
             )
             return ["codex", "gemini"], note
         return ["codex", "opus", "gemini"], None
@@ -6411,7 +6419,7 @@ def cmd_final_review(args: argparse.Namespace) -> int:
     })
     (run_dir / "evidence.md").write_text(checks_result["evidence_markdown"], encoding="utf-8")
 
-    # Resolve automatic backends AFTER checks so red builds conserve Opus quota.
+    # Resolve automatic backends AFTER checks so broken-syntax builds conserve Opus quota.
     backends, auto_skip_note = resolve_default_backends(
         "final-review",
         args.backends,
@@ -7346,7 +7354,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr.add_argument("--lint-cmd", default="", help="Explicit lint command override (runs via bash -c)")
     p_fr.add_argument("--no-tests", action="store_true", help="Skip unit test auto-detection/execution")
     p_fr.add_argument("--no-checks", action="store_true", help="Skip linters and tests (static/syntax/logs still run)")
-    p_fr.add_argument("--no-repo-check", action="store_true", help="Skip executing ./bin/repo-check")
+    p_fr.add_argument(
+        "--no-repo-check",
+        action="store_true",
+        help="Skip executing repo-level verify/check scripts (./scripts/verify.sh, ./bin/verify, ./bin/repo-check)",
+    )
     p_fr.add_argument(
         "--checks-timeout",
         type=int,
@@ -7359,7 +7371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fr.add_argument(
         "--backends",
         default=None,
-        help="Comma-separated backends (default: codex,opus,gemini; codex,gemini with --recheck or hard check failures)",
+        help="Comma-separated backends (default: codex,opus,gemini; codex,gemini with --recheck or syntax check failures)",
     )
     p_fr.add_argument("--stage2-gemini-model", default=os.environ.get("ADVERSARIAL_COUNCIL_STAGE2_GEMINI_MODEL", STAGE2_GEMINI_MODEL))
     p_fr.add_argument("--no-cross-exam", action="store_true", help="Disable Stage 2 cross-examination")
